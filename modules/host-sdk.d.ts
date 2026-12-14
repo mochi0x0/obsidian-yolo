@@ -23,6 +23,11 @@ import type {
   YoloModuleMarkdownContentViewV1,
   YoloModuleMarkdownEditorOptionsV1,
   YoloModuleMarkdownEditorV1,
+  YoloModuleMathLayoutV1,
+  YoloModuleMathPieceV1,
+  YoloModuleMathRequestV1,
+  YoloModuleMathShapeV1,
+  YoloModuleMathV1,
   YoloModuleMenuItemV1,
   YoloModuleOpenFileLocationV1,
   YoloModulePdfAnnotationV1,
@@ -44,7 +49,7 @@ import type {
 
 declare global {
   const yolo: YoloModuleRuntimeRegistration
-  type YoloModuleHostApiVersion = '1.12.0'
+  type YoloModuleHostApiVersion = '1.14.0'
   type YoloModuleHostApiV1 = YoloHostApiV1
   type YoloModuleHostActionToastV1 = YoloModuleActionToastV1
   type YoloModuleHostChatModeV1 = YoloModuleChatModeV1
@@ -66,6 +71,11 @@ declare global {
   type YoloModuleHostMarkdownEditorOptionsV1 = YoloModuleMarkdownEditorOptionsV1
   type YoloModuleHostMenuItemV1 = YoloModuleMenuItemV1
   type YoloModuleHostOpenFileLocationV1 = YoloModuleOpenFileLocationV1
+  type YoloModuleHostMathV1 = YoloModuleMathV1
+  type YoloModuleHostMathLayoutV1 = YoloModuleMathLayoutV1
+  type YoloModuleHostMathPieceV1 = YoloModuleMathPieceV1
+  type YoloModuleHostMathRequestV1 = YoloModuleMathRequestV1
+  type YoloModuleHostMathShapeV1 = YoloModuleMathShapeV1
   type YoloModuleHostPdfV1 = YoloModulePdfV1
   type YoloModuleHostSaveFileOptionsV1 = YoloModuleSaveFileOptionsV1
   type YoloModuleHostPdfAnnotationV1 = YoloModulePdfAnnotationV1

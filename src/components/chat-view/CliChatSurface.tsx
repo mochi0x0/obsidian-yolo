@@ -13,6 +13,7 @@ import {
 import { useApp } from '../../contexts/app-context'
 import { useLanguage } from '../../contexts/language-context'
 import { usePlugin } from '../../contexts/plugin-context'
+import { useSettings } from '../../contexts/settings-context'
 import type { AgentConversationRunSummary } from '../../core/agent/service'
 import {
   type ChatRuntimeActions,
@@ -33,6 +34,13 @@ import type { ChatTimelineItem } from '../../types/chat-timeline'
 import type { MentionableAssistantQuote } from '../../types/mentionable'
 import type { GroupEditSummary } from '../../utils/chat/editSummary'
 import { buildChatTimelineItems } from '../../utils/chat/timeline'
+import {
+  type TimelineTurn,
+  type TurnFacts,
+  buildTurnFacts,
+  getLatestTurnRunState,
+  getSliceTurn,
+} from '../../utils/chat/timelineTurns'
 import { getNodeWindow } from '../../utils/dom/window-context'
 
 import AssistantErrorCard from './AssistantErrorCard'
@@ -40,8 +48,12 @@ import AssistantMessageReasoning from './AssistantMessageReasoning'
 import { CliRuntimeControls } from './chat-input/CliRuntimeControls'
 import { editorStateToPlainText } from './chat-input/utils/editor-state-to-plain-text'
 import { ChatRuntimeActionsProvider } from './chat-runtime-actions-context'
-import { getChatSurfacePreset } from './chat-surface-presets'
+import {
+  getChatSurfacePreset,
+  withChatPreferences,
+} from './chat-surface-presets'
 import type { ChatSurfacePreset } from './chat-surface-presets'
+import type { ChatConversationPaneProps } from './ChatConversationPane'
 import { CliSubagentProvider } from './cli-subagent-context'
 import type { AcceptedCliDraft } from './cliChatIntegration'
 import { buildCliSubagentReadModel } from './cliSubagentReadModel'
@@ -52,7 +64,6 @@ import { openEditSummaryFile } from './openEditSummaryFile'
 import { useAutoScroll } from './useAutoScroll'
 import { useChatHistoryWindow } from './useChatHistoryWindow'
 import {
-  findAssistantGroupIdForRunAnchor,
   useChatTimelineReadModel,
   useStableChatTimelineItems,
 } from './useChatTimelineReadModel'
@@ -77,6 +88,8 @@ export type CliChatSurfaceProps = {
   actions: ChatRuntimeActions
   footerContent: ReactNode
   emptyStateWorkspaceTitle?: ReactNode
+  /** See `ChatConversationPaneProps['emptyStateOverride']`. */
+  emptyStateOverride?: ChatConversationPaneProps['emptyStateOverride']
   onRewriteUserMessage: (
     sourceMessage: ChatUserMessage,
     editedMessage: ChatUserMessage,
@@ -315,16 +328,6 @@ function CliUserMessage({
   )
 }
 
-const getLatestUserMessageId = (
-  messages: readonly ChatMessage[],
-): string | undefined => {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message?.role === 'user') return message.id
-  }
-  return undefined
-}
-
 const getSourceUserMessageForGroup = (
   messages: readonly ChatMessage[],
   groupMessageIds: readonly string[],
@@ -437,17 +440,14 @@ const toAgentRunStatus = (
 
 const buildRunSummary = ({
   conversationId,
-  messages,
   runState,
 }: {
   conversationId: string
-  messages: readonly ChatMessage[]
   runState: CliRuntimeRunState
 }): AgentConversationRunSummary => {
   const isActive = ACTIVE_RUN_STATES.has(runState)
   return {
     conversationId,
-    anchorMessageId: getLatestUserMessageId(messages),
     status: toAgentRunStatus(runState),
     isRunning: runState === 'running',
     isActive,
@@ -467,6 +467,7 @@ export function CliChatSurface({
   actions,
   footerContent,
   emptyStateWorkspaceTitle,
+  emptyStateOverride,
   onRewriteUserMessage,
   onPresentedDraftHandled,
   cachedModels,
@@ -635,19 +636,41 @@ export function CliChatSurface({
     () =>
       buildRunSummary({
         conversationId,
-        messages: snapshot.messages,
         runState: snapshot.runState,
       }),
-    [conversationId, snapshot.messages, snapshot.runState],
+    [conversationId, snapshot.runState],
   )
-  const runSummaryAssistantGroupId = useMemo(
-    () =>
-      findAssistantGroupIdForRunAnchor({
-        groupedChatMessages: readModel.groupedChatMessages,
-        anchorMessageId: runSummary.anchorMessageId,
-      }),
-    [readModel.groupedChatMessages, runSummary.anchorMessageId],
-  )
+  const latestTurnRunState = getLatestTurnRunState(runSummary)
+  const turnFactsRef = useRef<Map<string, TurnFacts> | undefined>(undefined)
+  const turnFacts = useMemo(() => {
+    const next = buildTurnFacts({
+      groupedChatMessages: readModel.groupedChatMessages,
+      turnBoundaryMessageIds: readModel.assistantGroupBoundaryMessageIds,
+      latestTurnRunState,
+      previous: turnFactsRef.current,
+    })
+    turnFactsRef.current = next
+    return next
+  }, [
+    latestTurnRunState,
+    readModel.assistantGroupBoundaryMessageIds,
+    readModel.groupedChatMessages,
+  ])
+  const sliceTurnsRef = useRef<Map<string, TimelineTurn>>(new Map())
+  const sliceTurns = useMemo(() => {
+    const next = new Map<string, TimelineTurn>()
+    for (const item of stableTimelineItems) {
+      if (item.kind !== 'assistant-group') continue
+      const turn = getSliceTurn(
+        turnFacts.get(item.messageIds[0] ?? ''),
+        item.messageIds,
+        sliceTurnsRef.current.get(item.renderKey),
+      )
+      if (turn) next.set(item.renderKey, turn)
+    }
+    sliceTurnsRef.current = next
+    return next
+  }, [stableTimelineItems, turnFacts])
   const reviewConversationId = snapshot.sessionRef
     ? getCliSessionConversationId(snapshot.sessionRef)
     : null
@@ -729,7 +752,13 @@ export function CliChatSurface({
     snapshot.messages,
   ])
 
-  const surfacePreset = getChatSurfacePreset('cli')
+  const showResponseInfo =
+    useSettings().settings.chatOptions.showResponseInfo ?? false
+  const surfacePreset = useMemo(
+    () =>
+      withChatPreferences(getChatSurfacePreset('cli'), { showResponseInfo }),
+    [showResponseInfo],
+  )
   const timelineRendererContract =
     useMemo<ConversationTimelineRendererContract>(
       () => ({
@@ -798,10 +827,7 @@ export function CliChatSurface({
           )
           return {
             conversationId: getCliSessionConversationId(snapshot.sessionRef),
-            conversationRunSummary:
-              timelineItem.groupId === runSummaryAssistantGroupId
-                ? runSummary
-                : undefined,
+            turn: sliceTurns.get(timelineItem.renderKey),
             isApplying: false,
             activeApplyRequestKey: null,
             onApply: noop,
@@ -908,13 +934,13 @@ export function CliChatSurface({
         onQuoteAssistantSelection,
         onRewriteUserMessage,
         readModel.messagesById,
-        runSummary,
-        runSummaryAssistantGroupId,
+        sliceTurns,
         snapshot.sessionRef,
         snapshot.configuration,
         snapshot.messages,
         snapshot.runtimeId,
         snapshot.turnConfigurationByUserMessageId,
+        surfacePreset,
         t,
       ],
     )
@@ -933,13 +959,19 @@ export function CliChatSurface({
             `${quote.id ?? ''}:${quote.selector?.start ?? ''}:${quote.selector?.end ?? ''}:${quote.comment ?? ''}`,
         )
         .join(',')
-      return `${baseVersion}:${cliSubagentRenderVersion}:${quoteVersion}`
+      const turn = sliceTurns.get(timelineItem.renderKey)
+      const turnVersion = turn
+        ? `${turn.isEnd}:${turn.runState}:${turn.messages.length}`
+        : ''
+      return `${baseVersion}:${cliSubagentRenderVersion}:${quoteVersion}:${turnVersion}:${surfacePreset.assistantActions.showInlineInfo}`
     },
     [
       assistantQuotes,
       cliSubagentRenderVersion,
       focusedUserMessageId,
+      sliceTurns,
       snapshot.runState,
+      surfacePreset,
     ],
   )
 
@@ -996,6 +1028,7 @@ export function CliChatSurface({
         )}
         emptyStateIcon={<SquareTerminal size={18} strokeWidth={2} />}
         emptyStateIconMode="cli"
+        emptyStateOverride={emptyStateOverride}
         footerContent={footerContent}
       />
     </LiveEdgeFollowProvider>

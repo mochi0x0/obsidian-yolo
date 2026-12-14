@@ -4,6 +4,7 @@ import type { AssistantRenderStreamValue } from '../../core/agent/assistantRende
 import { getNodeWindow } from '../../utils/dom/window-context'
 
 import { useAssistantRenderStreamAccess } from './assistant-render-stream-context'
+import { mayContainVisualBlock } from './visual/visualBlocks'
 
 /**
  * 命令式文本源：token 到达只改写目标值并通知播放器，不进入 React。
@@ -15,12 +16,15 @@ export type StreamingContentSource = {
 }
 
 /**
- * `<think>` / `<yolo_block>` 会把一条消息切成多个块，块结构本身就是 React 结构，
- * 无法用命令式文本源驱动。只要正文里出现过标签，这条消息就退回逐次渲染的慢路径。
- * 普通聊天回复不含标签，走的是完全不进 React 的快路径。
+ * `<think>` / `<yolo_block>` 标签和 `yolo-visual` 代码块会把一条消息切成多个块，
+ * 块结构本身就是 React 结构，无法用命令式文本源驱动。只要正文里出现过它们，
+ * 这条消息就退回逐次渲染的慢路径。普通聊天回复两者都不含，走的是完全不进
+ * React 的快路径。
  */
 export const hasParsableTagMarkers = (content: string): boolean =>
-  content.includes('<think>') || content.includes('<yolo_block')
+  content.includes('<think>') ||
+  content.includes('<yolo_block') ||
+  mayContainVisualBlock(content)
 
 /**
  * 与 `parseTagContents` 对块内容做的首尾换行修剪保持一致，这样快路径与慢路径
@@ -256,4 +260,72 @@ export function useAssistantStreamedReasoning({
     return { reasoning, reasoningSource: null }
   }
   return { reasoning: sampled ?? reasoning, reasoningSource }
+}
+
+/**
+ * 生成中正文的低频采样，给不渲染正文、只需要知道「最近写到哪」的 React 结构用
+ * （子 Agent 卡片的副标题）。与思考预览同一节拍：token 频率与渲染频率解耦，
+ * 正文本身仍只在 render stream 里流动。
+ *
+ * 返回 null 表示此刻没有可采样的流（未在生成，或流还没写出第一个值）。
+ */
+export function useSampledAssistantContent({
+  conversationId,
+  messageId,
+  ownerNodeRef,
+}: {
+  conversationId?: string
+  messageId?: string
+  ownerNodeRef: React.RefObject<HTMLElement>
+}): string | null {
+  const access = useAssistantRenderStreamAccess()
+  const [sampled, setSampled] = useState<string | null>(null)
+
+  useEffect(() => {
+    // A different message (or none) starts from nothing, not from the last
+    // message's tail.
+    setSampled(null)
+    if (!access || !conversationId || !messageId) {
+      return
+    }
+
+    let latest: string | null = null
+    let timer: number | null = null
+    let timerWindow: Window | null = null
+
+    const flush = () => {
+      timer = null
+      setSampled(latest)
+    }
+
+    const apply = (value: AssistantRenderStreamValue) => {
+      latest = value.content
+      if (timer !== null) {
+        return
+      }
+      timerWindow = getNodeWindow(ownerNodeRef.current)
+      timer = timerWindow.setTimeout(flush, REASONING_STREAM_SAMPLE_MS)
+    }
+
+    const current = access.getAssistantRenderStream(conversationId, messageId)
+    if (current) {
+      apply(current)
+    }
+    const unsubscribe = access.subscribeAssistantRenderStream(
+      conversationId,
+      messageId,
+      apply,
+    )
+
+    return () => {
+      unsubscribe()
+      if (timer !== null) {
+        ;(timerWindow ?? getNodeWindow(ownerNodeRef.current)).clearTimeout(
+          timer,
+        )
+      }
+    }
+  }, [access, conversationId, messageId, ownerNodeRef])
+
+  return sampled
 }

@@ -7,6 +7,7 @@ import {
   describePathDenial,
   findPathOutsideScope,
   isPathAllowedByScope,
+  isVisibleForTraversal,
   isWorkspaceScopeActive,
   resolvePathVisibility,
 } from './workspaceScope'
@@ -58,6 +59,43 @@ describe('isPathAllowedByScope', () => {
     const s = scope({ include: ['/Projects/'] })
     expect(isPathAllowedByScope('/Projects/a.md', s)).toBe(true)
     expect(isPathAllowedByScope('Projects', s)).toBe(true)
+  })
+})
+
+describe('grantedPaths', () => {
+  const granted = {
+    ...scope({ include: ['Thesis'], exclude: ['Archive/Locked'] }),
+    grantedPaths: ['Templates/Outline.md', 'Archive'],
+  }
+
+  it('admits a granted file exactly and a granted folder with its subtree', () => {
+    expect(isPathAllowedByScope('Templates/Outline.md', granted)).toBe(true)
+    expect(isPathAllowedByScope('Templates/Other.md', granted)).toBe(false)
+    expect(isPathAllowedByScope('Archive', granted)).toBe(true)
+    expect(isPathAllowedByScope('Archive/2025/a.md', granted)).toBe(true)
+    expect(isPathAllowedByScope('Notes/a.md', granted)).toBe(false)
+  })
+
+  it('still lets exclude win over a grant', () => {
+    expect(isPathAllowedByScope('Archive/Locked/a.md', granted)).toBe(false)
+  })
+
+  it('makes ancestors of a granted path traversable', () => {
+    expect(isVisibleForTraversal('Templates', granted)).toBe(true)
+    expect(isVisibleForTraversal('Notes', granted)).toBe(false)
+  })
+
+  it('passes writes to granted paths through the tool pre-check', () => {
+    expect(
+      findPathOutsideScope(
+        'fs_edit',
+        { path: 'Templates/Outline.md' },
+        granted,
+      ),
+    ).toBeNull()
+    expect(
+      findPathOutsideScope('fs_edit', { path: 'Notes/a.md' }, granted),
+    ).toBe('Notes/a.md')
   })
 })
 
@@ -353,6 +391,24 @@ describe('buildRagScopeForWorkspace', () => {
     })
   })
 
+  it('searches granted paths as part of workspace.include', () => {
+    expect(
+      buildRagScopeForWorkspace({
+        workspace: {
+          ...scope({ include: ['Notes'] }),
+          grantedPaths: ['Archive'],
+        },
+        settings,
+      }),
+    ).toEqual({
+      scope: {
+        files: ['Notes', 'Archive'],
+        folders: ['Notes', 'Archive'],
+        exclude: [hiddenRoot],
+      },
+    })
+  })
+
   it('keeps the deeper root when pathScope and workspace.include nest', () => {
     // pathScope narrows to a folder the caller already resolved
     // (`vault_search`'s `path` argument); workspace.include is broader, so
@@ -565,6 +621,22 @@ describe('buildScopeExemptPathSet', () => {
         'YOLO/memory/Researcher/',
       ]),
     )
+  })
+
+  it("exempts the project's memory directory when enforcing a project's scope", () => {
+    const exemptPaths = buildScopeExemptPathSet({
+      settings: {
+        ...memorySettings,
+        projects: [
+          { id: 'p1', name: 'Thesis' },
+          { id: 'p2', name: 'Novel' },
+        ],
+      },
+      workspaceScope: { ...scope({ include: ['School'] }), projectId: 'p1' },
+    })
+
+    expect(exemptPaths).toContain('YOLO/memory/projects/Thesis/')
+    expect(exemptPaths).not.toContain('YOLO/memory/projects/Novel/')
   })
 
   it('lets scoped tool calls reach memory files but not another assistant', () => {

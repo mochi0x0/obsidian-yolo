@@ -1,3 +1,11 @@
+jest.mock('./useActiveDiffReview', () => ({
+  useActiveDiffReview: () => ({
+    activeReview: null,
+    revealActiveReview: () => undefined,
+  }),
+  isFsEditAwaitingReview: () => false,
+}))
+
 jest.mock('react', () => {
   const actual = jest.requireActual('react')
 
@@ -378,7 +386,7 @@ describe('AssistantToolMessageGroupItem', () => {
     expect(html).not.toContain('min-height')
   })
 
-  it('hides the footer while the owning foreground run is active', () => {
+  it('hides the footer while the turn is still running', () => {
     const assistantMessage: ChatAssistantMessage = {
       role: 'assistant',
       id: 'assistant-1',
@@ -393,17 +401,7 @@ describe('AssistantToolMessageGroupItem', () => {
       <AssistantToolMessageGroupItem
         messages={[assistantMessage]}
         conversationId="conversation-1"
-        conversationRunSummary={{
-          conversationId: 'conversation-1',
-          anchorMessageId: 'user-1',
-          status: 'running',
-          isRunning: true,
-          isActive: true,
-          isAbortable: true,
-          isQueueable: true,
-          isWaitingApproval: false,
-          isWaitingUserInput: false,
-        }}
+        turn={{ isEnd: true, messages: [], runState: 'streaming' }}
         showRetryAction={true}
         isApplying={false}
         activeApplyRequestKey={null}
@@ -424,6 +422,38 @@ describe('AssistantToolMessageGroupItem', () => {
     expect(mockedAssistantToolMessageGroupActions).not.toHaveBeenCalled()
   })
 
+  it('shows the footer only on the slice that ends its turn', () => {
+    const assistantMessage: ChatAssistantMessage = {
+      role: 'assistant',
+      id: 'assistant-1',
+      content: 'first part of a turn that goes on below',
+      metadata: { generationState: 'completed', sourceUserMessageId: 'user-1' },
+    }
+    const render = (isEnd: boolean) =>
+      renderToStaticMarkup(
+        <AssistantToolMessageGroupItem
+          messages={[assistantMessage]}
+          conversationId="conversation-1"
+          turn={{ isEnd, messages: [assistantMessage], runState: 'settled' }}
+          isApplying={false}
+          activeApplyRequestKey={null}
+          onApply={() => {}}
+          onToolMessageUpdate={() => {}}
+          onEditStart={() => {}}
+          onEditCancel={() => {}}
+          onEditSave={() => {}}
+          onDeleteGroup={() => {}}
+          onRetryGroup={() => {}}
+          onBranchGroup={() => {}}
+          onQuoteAssistantSelection={() => {}}
+          onOpenEditSummaryFile={() => {}}
+        />,
+      )
+
+    expect(render(false)).not.toContain('yolo-assistant-message-footer')
+    expect(render(true)).toContain('yolo-assistant-message-footer')
+  })
+
   it('shows the footer for a completed branch while another branch is active', () => {
     const assistantMessage: ChatAssistantMessage = {
       role: 'assistant',
@@ -440,17 +470,7 @@ describe('AssistantToolMessageGroupItem', () => {
       <AssistantToolMessageGroupItem
         messages={[assistantMessage]}
         conversationId="conversation-1"
-        conversationRunSummary={{
-          conversationId: 'conversation-1',
-          anchorMessageId: 'user-1',
-          status: 'running',
-          isRunning: true,
-          isActive: true,
-          isAbortable: true,
-          isQueueable: true,
-          isWaitingApproval: false,
-          isWaitingUserInput: false,
-        }}
+        turn={{ isEnd: true, messages: [], runState: 'streaming' }}
         showRetryAction={true}
         isApplying={false}
         activeApplyRequestKey={null}
@@ -494,7 +514,7 @@ describe('AssistantToolMessageGroupItem', () => {
     renderToStaticMarkup(
       <AssistantToolMessageGroupItem
         messages={messages}
-        inlineInfoMessages={messages}
+        turn={{ isEnd: true, messages, runState: 'settled' }}
         activeBranchKey="model-b"
         conversationId="conversation-1"
         isApplying={false}
@@ -634,7 +654,7 @@ describe('AssistantToolMessageGroupItem', () => {
       expect(summaryText(html)).toContain('Read 2 file(s)')
       expect(summaryText(html)).toContain('Virtual terminal 1 time(s)')
       expect(html).toContain('aria-expanded="false"')
-      // 段已落定，不该还挂着光流。
+      // 段已落定，不该还挂着跳动点。
       expect(html).not.toContain('is-active')
     })
 
@@ -786,7 +806,7 @@ describe('AssistantToolMessageGroupItem', () => {
       )
 
       // 仍然只有一个段，且它知道自己还在跑。若请求消息切断了段，这一段会被
-      // 当成已落定，光流就不会挂上。
+      // 当成已落定，跳动点就不会挂上。
       expect(summaryText(html)).toContain('Read 2 file(s)')
       expect(html).toContain('is-active')
     })
@@ -866,9 +886,31 @@ describe('AssistantToolMessageGroupItem', () => {
       )
 
       // 新一轮刚开、还没吐出任何请求：折叠行的文字与落定时逐字相同，只是挂上
-      // 光流——而不是在它下面长出一个思考占位行再收回去。
+      // 跳动点——而不是在它下面长出一个思考占位行再收回去。
       expect(summaryText(html)).toContain('Read 2 file(s)')
       expect(html).toContain('is-active')
+    })
+
+    it('stays active between a settled call and the next message while the run goes on', () => {
+      const html = renderToStaticMarkup(
+        <AssistantToolMessageGroupItem
+          {...baseProps}
+          turn={{ isEnd: true, messages: [], runState: 'streaming' }}
+          messages={[
+            hiddenAssistantMessage,
+            buildToolMessage('tool-1', [
+              { name: 'yolo_local__fs_read' },
+              { name: 'yolo_local__fs_read' },
+            ]),
+          ]}
+        />,
+      )
+
+      // Every call has settled and no next message exists yet, yet the run is
+      // still going: the model is preparing its next step. Judging by members
+      // alone would read this as done and stop the dots.
+      expect(html).toContain('is-active')
+      expect(html).toContain('yolo-dot-loader-minimal')
     })
 
     it('gives each count its own node so a change can replay its animation', () => {

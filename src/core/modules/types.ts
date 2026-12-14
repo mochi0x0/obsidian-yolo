@@ -1,6 +1,12 @@
 import type { ReactNode } from 'react'
 
 import type { YoloAgentCapability } from '../agent/capability-profile'
+import type {
+  MathLayout,
+  MathPiece,
+  MathRequest,
+  MathShape,
+} from '../runtime-components/contracts'
 
 import type { ModuleConfigV1 } from './moduleConfig'
 import type { ModuleFailure } from './moduleFailure'
@@ -103,6 +109,14 @@ export type YoloModuleFileViewInstanceV1 = Readonly<{
   getViewData(): string
   clear(): void
   onResize?(): void
+  /**
+   * Obsidian made this view the one being worked in — opened it, or switched
+   * back to its tab — and asks it to take the keyboard focus, as a note's
+   * editor takes the cursor. Without it focus stays on the document body, so
+   * keys and clipboard events (Mod+V's `paste`) reach nothing in the view
+   * until it is clicked.
+   */
+  focus?(): void
   /** Release all DOM, listeners, observers, rAF. Called on view close and on
    * window migration (host rebuilds via factory afterwards). */
   dispose(): void
@@ -341,6 +355,17 @@ export type YoloModuleToolSetV1 = Readonly<{
   description?: LocalizedTextV1
   category: YoloModuleToolSetCategoryV1
   tools: readonly YoloModuleAgentToolV1[]
+  /**
+   * Skill packages that apply wherever this set does: in ordinary chat, for
+   * as long as the module is active. Declared and projected exactly like
+   * `YoloModuleChatModeV1.skills` — each entry the artifact-relative path of
+   * a package's `SKILL.md`, copied on activation into
+   * `<yolo base>/modules/<moduleId>/skills/<package>/` — but listed with the
+   * user's own skills rather than only inside a mode: the same assistant
+   * preferences and global switch apply, and a same-named user/vault skill
+   * wins. Since 1.14.0.
+   */
+  skills?: readonly string[]
 }>
 
 /**
@@ -530,6 +555,19 @@ export type YoloModuleMarkdownContentViewV1 = {
    */
   getScrollLine(): number
   /**
+   * Where the view is read: the first source line of the top-level block its
+   * top edge is in (0 at the document's top), and how far that edge is below
+   * the block's start, in the view's own CSS pixels — not scaled by any
+   * transform an ancestor draws it at. A render of the document from that
+   * line, moved up by that much, shows what the view shows; `scrollTo` brings
+   * the view back to it. Since 1.13.0.
+   */
+  getReadingPosition(): Readonly<{ line: number; offset: number }>
+  /**
+   * A line that starts a top-level block lands exactly: the start of that
+   * block at the top edge. Any other line, a fraction included, is placed in
+   * proportion within its block, as Obsidian places it.
+   *
    * `onSettled` runs when the view is actually showing that line, which is
    * not when this returns: a preview that has not rendered yet has no
    * measured sections to find the line among, so it stays where it is and
@@ -539,6 +577,13 @@ export type YoloModuleMarkdownContentViewV1 = {
    * is how it knows the gap is over.
    */
   scrollToLine(line: number, onSettled?: () => void): void
+  /**
+   * Brings the view to a position `getReadingPosition` reads: the top-level
+   * block starting at `line` (or the last one starting above it), `offset`
+   * of the view's own CSS pixels below its start at the top edge.
+   * `onSettled` as `scrollToLine`'s. Since 1.13.0.
+   */
+  scrollTo(line: number, offset: number, onSettled?: () => void): void
   destroy(): void
 }
 
@@ -610,6 +655,20 @@ export type YoloModuleMarkdownEditorV1 = {
    * of the document, the first keystroke scrolls the view back there.
    */
   openAtLine(line: number): void
+  /**
+   * How far the view's top edge is below where `line` (0-based) starts, in
+   * the editor's own CSS pixels — not scaled by any transform an ancestor
+   * draws it at. Read with the first line of the block that edge is in, it
+   * is a reading position as a module keeps one: a block, and how far into
+   * it. Since 1.13.0.
+   */
+  getScrollOffset(line: number): number
+  /**
+   * Opens the editor `offset` of its own CSS pixels below where `line`
+   * (0-based) starts — the position `getScrollOffset` reads — with the caret
+   * on the line shown at the top, as `openAtLine` puts it. Since 1.13.0.
+   */
+  openAt(line: number, offset: number): void
   destroy(): void
 }
 
@@ -1130,6 +1189,46 @@ export type YoloModulePdfV1 = Readonly<{
   ): Promise<ArrayBuffer>
 }>
 
+/** A formula to lay out: TeX, inline (`$…$`) or display (`$$…$$`). */
+export type YoloModuleMathRequestV1 = MathRequest
+/** A formula as Obsidian lays it out in a note, in ems, as shapes. */
+export type YoloModuleMathLayoutV1 = MathLayout
+export type YoloModuleMathPieceV1 = MathPiece
+export type YoloModuleMathShapeV1 = MathShape
+
+/** Formulas, laid out for a module that draws its own text. */
+export type YoloModuleMathV1 = Readonly<{
+  /**
+   * Each formula as Obsidian's MathJax lays it out in a note — the same
+   * version, font and TeX packages — in order: pieces inline math may wrap
+   * between, each a list of shapes (glyph outlines, rules, text) in ems of
+   * the text around it. Null for one with something in it that is not drawn
+   * as these shapes; show that one as Obsidian does. Rejects when the math
+   * engine runtime component is disabled or failed to install (it is
+   * installed on demand, so the first call may wait for a download).
+   */
+  layout(
+    requests: readonly YoloModuleMathRequestV1[],
+  ): Promise<readonly (YoloModuleMathLayoutV1 | null)[]>
+}>
+
+export type YoloModuleNetworkResponseV1 = Readonly<{
+  /** The response's `Content-Type`, when it has one. */
+  contentType: string | null
+  body: ArrayBuffer
+}>
+
+/** The web, as far as a module may read it. */
+export type YoloModuleNetworkV1 = Readonly<{
+  /**
+   * GETs `url` (http or https) through Obsidian, which no site's CORS policy
+   * applies to: for a resource the module will read, such as the pixels of
+   * an image another site serves. Rejects on any other address, a failed
+   * request, or a status outside 2xx.
+   */
+  requestBinary(url: string): Promise<YoloModuleNetworkResponseV1>
+}>
+
 export type YoloModuleCapabilitiesV1 = Readonly<{
   agent: YoloModuleAgentV1
   assets: YoloModuleAssetsV1
@@ -1137,6 +1236,8 @@ export type YoloModuleCapabilitiesV1 = Readonly<{
   chat: YoloModuleChatV1
   config: ModuleConfigV1
   i18n: YoloModuleI18nV1
+  math: YoloModuleMathV1
+  network: YoloModuleNetworkV1
   paths: YoloModulePathsV1
   pdf: YoloModulePdfV1
   privateStorage: ModulePrivateStorageV1

@@ -9,7 +9,9 @@ import type {
   ChatRef,
   ChatRuntimeSnapshot,
 } from './components/chat-view/Chat'
+import type { NativeHeaderSlots } from './components/chat-view/ChatHeader'
 import ChatSidebarTabs from './components/chat-view/ChatSidebarTabs'
+import { showMoveToProjectMenu } from './components/chat-view/projects/moveToProjectMenu'
 import { ConfirmModal } from './components/modals/ConfirmModal'
 import { CHAT_VIEW_TYPE } from './constants'
 import { AppProvider } from './contexts/app-context'
@@ -25,25 +27,24 @@ import type { CliRuntimeScope } from './core/cli-runtime/coordinator'
 import type { PendingChatOpenPayload } from './features/chat/chatLeafSessionManager'
 import { getConversationDisplayTitle } from './hooks/useChatHistory'
 import type YoloPlugin from './main'
-import { ConversationOverrideSettings } from './types/conversation-settings.types'
+import type { TaskSource } from './types/chat'
 import {
   MentionableBlockData,
   MentionableImage,
   MentionableWebSelection,
 } from './types/mentionable'
+import { isInstanceOf } from './utils/dom/window-context'
 import { YOLO_ICON_ID } from './yoloIcon'
 
 export class ChatView extends ItemView {
   private displayTitle = 'Yolo chat'
-  // issue #567: Obsidian's `leaf.updateHeader()` only refreshes the
-  // tab-strip label, never the pane-top `.view-header-title` element — that
-  // element only gets its initial text once, at leaf-open time. Runtime
-  // instances expose it as an undocumented `titleEl: HTMLElement` property
-  // (verified empirically; not part of the public `ItemView`/`View` types),
-  // so we read it through a local type narrowing rather than `any`.
-  private isEditingTitle = false
-  private currentConversationRenamable = false
-  private boundTitleEl: HTMLElement | null = null
+  private nativeHeaderSlots: NativeHeaderSlots | undefined
+  // 标题栏的后退 / 前进在对话之间走（见 recordConversationHistory）：
+  // shownConversation 是此刻显示着的已落盘对话；historyTargetConversationId
+  // 是外部（后退 / 前进、工作区恢复）经 setState 要求打开的对话，到达它时
+  // 不再往历史里记，因为 Obsidian 已经自己挪过历史了。
+  private shownConversation: { id: string; title?: string } | null = null
+  private historyTargetConversationId: string | undefined
   private root: Root | null = null
   private initialChatProps?: ChatProps
   private restoredConversationId?: string
@@ -133,6 +134,9 @@ export class ChatView extends ItemView {
     }
 
     if (!this.isApplyingPersistedViewState && this.restoredConversationId) {
+      if (this.restoredConversationId !== this.shownConversation?.id) {
+        this.historyTargetConversationId = this.restoredConversationId
+      }
       this.scheduleRestoredConversationLoad()
     }
   }
@@ -150,9 +154,6 @@ export class ChatView extends ItemView {
       pendingPayload?.placement ?? manager.getLeafPlacement(this.leaf)
     manager.registerLeaf(this.leaf, placement)
     const leafSummary = manager.getLeafSummary(this.leaf)
-    this.currentConversationRenamable = Boolean(
-      leafSummary?.currentConversationPersisted,
-    )
     this.updateDisplayTitle(leafSummary?.currentConversationTitle)
     this.initialChatProps = this.getInitialChatProps(pendingPayload)
 
@@ -215,8 +216,6 @@ export class ChatView extends ItemView {
     this.root = null
     this.mountedHost = null
     this.mountedDoc = null
-    this.boundTitleEl = null
-    this.isEditingTitle = false
     await this.disposeCliRuntimeScope()
   }
 
@@ -289,11 +288,6 @@ export class ChatView extends ItemView {
     this.mountedHost = newHost
     this.mountedDoc = newHost.ownerDocument
     await this.render()
-    // Defensive: rebuild only replaces view-content (children[1]), so the
-    // header/titleEl should survive untouched — but re-sync anyway in case a
-    // platform's pop-out path ever recreates the whole leaf DOM including
-    // the header (see class-level note on `titleEl`).
-    this.syncHeaderTitleElement()
   }
 
   render(): Promise<void> {
@@ -358,25 +352,21 @@ export class ChatView extends ItemView {
                                 ...(this.initialChatProps ?? {}),
                                 cliRuntimeScope: this.cliRuntimeScope,
                                 seededRuntimeSnapshot,
+                                onOpenConversationMenu:
+                                  this.openConversationMenu,
+                                nativeHeader: this.ensureNativeHeaderSlots(),
                               }}
                               onConversationContextChange={(context) => {
                                 const manager =
                                   this.plugin.getChatLeafSessionManager()
                                 manager.updateLeafSummary(this.leaf, context)
+                                this.recordConversationHistory(context)
                                 this.updateRestoredConversationFromContext(
                                   context,
-                                )
-                                // Only a persisted conversation has a
-                                // rename path (ChatRef.renameCurrentConversation
-                                // no-ops otherwise) — gate the pane title's
-                                // click-to-edit affordance on the same flag.
-                                this.currentConversationRenamable = Boolean(
-                                  context.currentConversationPersisted,
                                 )
                                 this.updateDisplayTitle(
                                   context.currentConversationTitle,
                                 )
-                                this.syncHeaderTitleElement()
                                 void this.persistLeafViewState(context)
                               }}
                               onRuntimeSnapshotChange={(snapshot) => {
@@ -404,11 +394,9 @@ export class ChatView extends ItemView {
   }
 
   /**
-   * issue #567. Opens the history dropdown — used by the "Open chat
-   * history" command (`main.ts`) so it's reachable via the command palette,
-   * a bound keyboard shortcut, or Commander. The in-content History button
-   * (`ChatHeader`) keeps its own direct click handler; this is a second
-   * entry point onto the same `ChatListDropdown` instance.
+   * issue #567. Reveals the chat sidebar and focuses its history search —
+   * used by the "Open chat history" command (`main.ts`) so it's reachable
+   * via the command palette, a bound keyboard shortcut, or Commander.
    */
   openChatHistory(): void {
     this.plugin.getChatLeafSessionManager().touchLeafInteracted(this.leaf)
@@ -436,6 +424,13 @@ export class ChatView extends ItemView {
   exportCurrentConversation(): void {
     this.plugin.getChatLeafSessionManager().touchLeafInteracted(this.leaf)
     this.chatRef.current?.exportCurrentConversation()
+  }
+
+  /** Open a delegated subagent's detail view; waits for a just-opened chat
+   * to mount, and Chat holds the request until the conversation shows. */
+  async openSubagentDetail(conversationId: string, source: TaskSource) {
+    const chatRef = await this.waitForChatRef()
+    chatRef?.openSubagentDetail(conversationId, source)
   }
 
   async loadConversation(conversationId: string) {
@@ -571,14 +566,6 @@ export class ChatView extends ItemView {
     this.chatRef.current?.submitMainInput()
   }
 
-  getCurrentConversationOverrides(): ConversationOverrideSettings | undefined {
-    return this.chatRef.current?.getCurrentConversationOverrides()
-  }
-
-  getCurrentConversationModelId(): string | undefined {
-    return this.chatRef.current?.getCurrentConversationModelId()
-  }
-
   private getInitialChatProps(
     payload?: PendingChatOpenPayload,
   ): ChatProps | undefined {
@@ -624,6 +611,80 @@ export class ChatView extends ItemView {
     }
 
     return undefined
+  }
+
+  /**
+   * 让标题栏的后退 / 前进在对话之间走。离开一个已落盘的对话时，把它作为一条
+   * 历史记进标签页，形状和 Obsidian 自己记的一样，后退时 Obsidian 会带着它
+   * 调 setState，由 setState 加载那个对话。
+   *
+   * 不用 Obsidian 的 `navigation = true` 来自动记：那会让聊天标签页变成普通
+   * 的可导航标签页，在它处于活动状态时从文件列表点开笔记，笔记会直接顶掉
+   * 对话。历史对象不是公开 API，拿不到就不记。
+   *
+   * 新对话还没落盘时不进历史：从它后退回到上一个对话，而落盘之后它就是一个
+   * 普通对话，下次离开时照常记。
+   */
+  private recordConversationHistory(context: {
+    currentConversationId?: string
+    currentConversationPersisted?: boolean
+    currentConversationTitle?: string
+  }): void {
+    const conversationId = context.currentConversationId
+    const shown = this.shownConversation
+    const arrivedViaHistory =
+      conversationId !== undefined &&
+      conversationId === this.historyTargetConversationId
+    if (arrivedViaHistory) {
+      this.historyTargetConversationId = undefined
+    }
+
+    if (shown && conversationId !== shown.id && !arrivedViaHistory) {
+      this.pushConversationHistory(shown)
+    }
+
+    if (context.currentConversationPersisted && conversationId) {
+      this.shownConversation = {
+        id: conversationId,
+        title: context.currentConversationTitle,
+      }
+    } else if (conversationId !== shown?.id) {
+      this.shownConversation = null
+    }
+  }
+
+  private pushConversationHistory(conversation: {
+    id: string
+    title?: string
+  }): void {
+    const history = (
+      this.leaf as WorkspaceLeaf & {
+        history?: { pushState?: (entry: unknown) => void }
+      }
+    ).history
+    if (typeof history?.pushState !== 'function') return
+
+    const viewState = this.leaf.getViewState()
+    const { currentConversationTitle: _currentTitle, ...restState } =
+      viewState.state ?? {}
+    history.pushState({
+      title: getConversationDisplayTitle(
+        conversation.title,
+        this.plugin.t('chat.untitledConversation', 'New chat'),
+      ),
+      icon: this.getIcon(),
+      state: {
+        ...viewState,
+        state: {
+          ...restState,
+          currentConversationId: conversation.id,
+          ...(conversation.title
+            ? { currentConversationTitle: conversation.title }
+            : {}),
+        },
+      },
+      eState: {},
+    })
   }
 
   private updateRestoredConversationFromContext(context: {
@@ -817,150 +878,60 @@ export class ChatView extends ItemView {
         this.leaf as WorkspaceLeaf & { updateHeader?: () => void }
       ).updateHeader?.()
     }
-
-    // `updateHeader()` above only refreshes the tab label — the pane-top
-    // title element needs its text synced separately (see class-level note).
-    this.syncHeaderTitleElement()
-  }
-
-  private getHeaderTitleEl(): HTMLElement | null {
-    return (this as ItemView & { titleEl?: HTMLElement }).titleEl ?? null
   }
 
   /**
-   * Keeps the native `.view-header-title` element's text, editable-affordance
-   * class, and click binding in sync with `displayTitle` /
-   * `currentConversationRenamable`. Cheap and idempotent — safe to call from
-   * every place the underlying element or its bound state might have moved
-   * (title change, conversation-context change, rebuild after popout).
+   * 在原生视图标题栏里留两个挂载点给对话顶部栏：标题区放面包屑（原生标题
+   * 元素由 CSS 藏起来），按钮区放在原生 ⋯ 前面。标题栏是叶子自带的 DOM，
+   * 弹出窗口重建时也不会换，所以挂载点建一次、之后复用。
    */
-  private syncHeaderTitleElement(): void {
-    const titleEl = this.getHeaderTitleEl()
-    if (!titleEl) return
-
-    if (!this.isEditingTitle && titleEl.textContent !== this.displayTitle) {
-      titleEl.textContent = this.displayTitle
+  private ensureNativeHeaderSlots(): NativeHeaderSlots | undefined {
+    const header = this.containerEl.children[0] as HTMLElement | undefined
+    if (!header?.classList.contains('view-header')) return undefined
+    if (
+      this.nativeHeaderSlots?.header === header &&
+      this.nativeHeaderSlots.title.isConnected &&
+      this.nativeHeaderSlots.actions.isConnected
+    ) {
+      return this.nativeHeaderSlots
     }
-
-    titleEl.toggleClass(
-      'yolo-view-header-title-editable',
-      this.currentConversationRenamable && !this.isEditingTitle,
+    const titleContainer = header.querySelector<HTMLElement>(
+      '.view-header-title-container',
     )
-    if (this.currentConversationRenamable && !this.isEditingTitle) {
-      titleEl.setAttribute(
-        'aria-label',
-        this.plugin.t(
-          'chat.paneTitle.renameAriaLabel',
-          'Click to rename conversation',
-        ),
-      )
-    } else if (!this.isEditingTitle) {
-      titleEl.removeAttribute('aria-label')
-    }
-
-    if (titleEl !== this.boundTitleEl) {
-      this.boundTitleEl = titleEl
-      this.registerDomEvent(titleEl, 'click', this.handleTitleClick)
-    }
-  }
-
-  private handleTitleClick = (): void => {
-    if (this.isEditingTitle || !this.currentConversationRenamable) return
-    this.beginTitleEditing()
+    const actionsContainer = header.querySelector<HTMLElement>('.view-actions')
+    if (!titleContainer || !actionsContainer) return undefined
+    const title = titleContainer.createDiv({
+      cls: 'yolo-view-header-slot yolo-view-header-title-slot',
+    })
+    const actions = header.ownerDocument.createElement('div')
+    actions.className = 'yolo-view-header-slot yolo-view-header-actions-slot'
+    actionsContainer.prepend(actions)
+    this.nativeHeaderSlots = { header, title, actions }
+    return this.nativeHeaderSlots
   }
 
   /**
-   * Turns the pane title into a plain contenteditable field: select-all on
-   * entry, Enter commits (via blur), Esc cancels and restores the previous
-   * text, blur commits. An empty/unchanged submission is treated as a
-   * cancel. Commit calls through `ChatRef.renameCurrentConversation` so
-   * history list, tab label, and CLI session overlays all stay in sync —
-   * the same rename path `ChatHeader`'s history dropdown uses.
+   * 自绘顶部栏的 ⋯（没有原生标题栏时才出现）：和原生 ⋯、标签页右键同一份
+   * 内容（onPaneMenu），挂在按钮下方。
    */
-  private beginTitleEditing(): void {
-    const titleEl = this.getHeaderTitleEl()
-    if (!titleEl || this.isEditingTitle) return
-
-    this.isEditingTitle = true
-    const originalTitle = this.displayTitle
-
-    titleEl.contentEditable = 'true'
-    titleEl.spellcheck = false
-    titleEl.addClass('yolo-view-header-title-editing')
-    titleEl.removeClass('yolo-view-header-title-editable')
-    titleEl.setAttribute(
-      'aria-label',
-      this.plugin.t(
-        'chat.paneTitle.editingAriaLabel',
-        'Editing conversation title',
-      ),
+  private openConversationMenu = (anchor: HTMLElement): void => {
+    const menu = new Menu()
+    this.onPaneMenu(menu, 'more-options')
+    const rect = anchor.getBoundingClientRect()
+    menu.showAtPosition(
+      { x: rect.left, y: rect.bottom + 4 },
+      anchor.ownerDocument,
     )
-
-    titleEl.focus()
-    const selection = titleEl.ownerDocument.getSelection()
-    if (selection) {
-      const range = titleEl.ownerDocument.createRange()
-      range.selectNodeContents(titleEl)
-      selection.removeAllRanges()
-      selection.addRange(range)
-    }
-
-    let settled = false
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Enter') {
-        event.preventDefault()
-        titleEl.blur()
-      } else if (event.key === 'Escape') {
-        event.preventDefault()
-        finish(false)
-      }
-    }
-    const onBlur = () => finish(true)
-
-    const finish = (commit: boolean): void => {
-      if (settled) return
-      settled = true
-      titleEl.removeEventListener('keydown', onKeyDown)
-      titleEl.removeEventListener('blur', onBlur)
-      titleEl.removeAttribute('contenteditable')
-      titleEl.removeClass('yolo-view-header-title-editing')
-      this.isEditingTitle = false
-
-      const trimmedTitle = (titleEl.textContent ?? '').trim()
-      // Blank or unchanged submissions are treated as a cancel.
-      if (!commit || !trimmedTitle || trimmedTitle === originalTitle) {
-        this.syncHeaderTitleElement()
-        return
-      }
-
-      const renamePromise =
-        this.chatRef.current?.renameCurrentConversation(trimmedTitle)
-      if (!renamePromise) {
-        this.syncHeaderTitleElement()
-        return
-      }
-
-      // Optimistic: reflect the typed title immediately (pane + tab). The
-      // async round trip through onConversationContextChange will confirm
-      // (no-op) or, on failure below, we revert.
-      this.updateDisplayTitle(trimmedTitle)
-      renamePromise.catch((error: unknown) => {
-        console.error('[YOLO] Failed to rename conversation', error)
-        this.updateDisplayTitle(originalTitle)
-      })
-    }
-
-    titleEl.addEventListener('keydown', onKeyDown)
-    titleEl.addEventListener('blur', onBlur)
   }
 
   /**
-   * issue #567. Adds a conversation-management group to the pane's
-   * native "···" menu: rename / pin-toggle / export / delete. All four act
-   * on the active conversation and are disabled when it isn't persisted yet
-   * (a brand-new, not-yet-saved chat has nothing to rename/pin/export/
-   * delete) — export is omitted entirely when the active runtime doesn't
-   * support vault export, matching `ChatHeader`'s conditional rendering.
+   * issue #567. Adds a conversation-management group to the pane menu:
+   * rename / pin-toggle / move to project / export / delete. Shared by the
+   * tab's context menu and the chat top bar's ⋯ (`openConversationMenu`).
+   * Every item acts on the active conversation and is disabled when it isn't
+   * persisted yet (a brand-new chat has nothing to act on); export is omitted
+   * when the active runtime doesn't support vault export, and move when there
+   * are no projects.
    */
   onPaneMenu(menu: Menu, source: string): void {
     super.onPaneMenu(menu, source)
@@ -977,7 +948,7 @@ export class ChatView extends ItemView {
         .setDisabled(!persisted)
         .onClick(() => {
           if (!persisted) return
-          this.beginTitleEditing()
+          this.chatRef.current?.beginRenameCurrentConversation()
         }),
     )
 
@@ -988,13 +959,50 @@ export class ChatView extends ItemView {
             ? this.plugin.t('sidebar.chatList.unpinConversation', 'Unpin')
             : this.plugin.t('sidebar.chatList.pinConversation', 'Pin'),
         )
-        .setIcon(state?.pinned ? 'star-off' : 'star')
+        .setIcon(state?.pinned ? 'pin-off' : 'pin')
         .setDisabled(!persisted)
         .onClick(() => {
           if (!persisted) return
           void this.chatRef.current?.toggleCurrentConversationPinned()
         }),
     )
+
+    const projects = this.plugin.settings.projects
+    if (projects.length > 0) {
+      menu.addItem((item) =>
+        item
+          .setTitle(
+            this.plugin.t('chat.projects.moveToProject', 'Move to project'),
+          )
+          .setIcon('folder-input')
+          .setDisabled(!persisted)
+          .onClick((event) => {
+            if (!persisted || !state) return
+            const doc = this.containerEl.ownerDocument
+            const fallback = this.containerEl.getBoundingClientRect()
+            showMoveToProjectMenu({
+              projects,
+              conversation: {
+                id: state.conversationId,
+                projectId: state.projectId,
+              },
+              onMove: (conversationId, projectId) =>
+                this.chatRef.current?.moveConversationToProject(
+                  conversationId,
+                  projectId,
+                ),
+              position: isInstanceOf(event, MouseEvent)
+                ? { x: event.clientX, y: event.clientY }
+                : { x: fallback.left + 16, y: fallback.top + 48 },
+              doc,
+              removeLabel: this.plugin.t(
+                'chat.projects.removeFromProject',
+                'Remove from project',
+              ),
+            })
+          }),
+      )
+    }
 
     if (state?.canExport) {
       menu.addItem((item) =>
@@ -1031,7 +1039,7 @@ export class ChatView extends ItemView {
    * `src/components/modals/ConfirmModal.tsx`) before deleting the active
    * conversation. Delete cleanup + post-delete conversation switching is
    * `ChatRef.deleteCurrentConversation`'s sunk implementation, shared with
-   * `ChatHeader`'s history dropdown.
+   * the sidebar history list.
    */
   private confirmDeleteCurrentConversation(): void {
     new ConfirmModal(this.app, {

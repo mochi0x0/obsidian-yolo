@@ -10,92 +10,12 @@
   gap: var(--size-4-1);
 }
 
-/* Assistant selector styles - matched with model selector */
-.yolo-chat-header-right button.yolo-assistant-selector-button {
-  all: unset;
-  display: flex !important;
-  align-items: center !important;
-  gap: 4px !important;
-  background-color: transparent !important;
-  box-shadow: none !important;
-  border: 0 !important;
-  padding: 0 !important;
-  font-size: var(--font-smallest) !important;
-  font-weight: var(--font-medium) !important;
-  color: var(--text-muted) !important;
-  cursor: pointer !important;
-  height: auto !important;
-  min-width: 34px !important;
-  flex: 0 100 auto !important;
-  margin-left: auto !important;
-}
-
-.yolo-chat-header-right button.yolo-assistant-selector-button:hover {
-  color: var(--text-normal) !important;
-  background-color: transparent !important;
-}
-
-.yolo-chat-header-right
-  button.yolo-assistant-selector-button[data-state='open'] {
-  color: var(--text-normal) !important;
-}
-
-.yolo-chat-header-right .yolo-assistant-selector-current {
-  flex-shrink: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.yolo-chat-header-right .yolo-assistant-selector-icon {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.yolo-assistant-selector-current-icon {
-  width: 18px;
-  height: 18px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  background: linear-gradient(
-    135deg,
-    color-mix(
-      in srgb,
-      var(--h1-color, var(--interactive-accent)) 90%,
-      transparent
-    ),
-    color-mix(
-      in srgb,
-      var(--h1-color, var(--interactive-accent)) 60%,
-      #ffffff 12%
-    )
-  );
-  color: var(--text-on-accent, #ffffff);
-  box-shadow: 0 0 8px rgba(var(--interactive-accent-rgb, 128 90 213), 0.25);
-}
-
-.yolo-assistant-selector-current-icon svg {
-  width: 12px;
-  height: 12px;
-}
-
 .yolo-assistant-selector-content {
   padding: var(--size-2-1);
   min-width: 240px;
   max-width: 320px;
   border-radius: var(--radius-m);
   overflow: hidden;
-}
-
-.yolo-assistant-selector-content.yolo-assistant-selector-content--workspace-floating {
-  width: auto;
-  min-width: max(var(--radix-popover-trigger-width, 0px), 200px);
-  max-width: 240px;
 }
 
 .yolo-assistant-selector-list {
@@ -161,8 +81,8 @@
   border-radius: var(--radius-m);
   text-align: left;
   font-family: inherit;
-  font-size: var(--font-ui-smaller);
-  line-height: var(--line-height-tight);
+  font-size: var(--yolo-font-meta);
+  line-height: var(--yolo-leading-ui);
   appearance: none;
   cursor: pointer;
   transition: background-color 0.15s ease;
@@ -257,13 +177,6 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-}
-
-/* In compact workspace-floating mode, keep palette rich rows but
-   shrink width back to the floating constraints. */
-.yolo-assistant-selector-content--palette.yolo-assistant-selector-content--workspace-floating {
-  min-width: max(var(--radix-popover-trigger-width, 0px), 220px);
-  max-width: 260px;
 }
 
 .yolo-assistant-selector-content--palette .yolo-assistant-selector-list {
@@ -372,7 +285,7 @@ button.yolo-assistant-selector-item-main {
 }
 
 .yolo-assistant-selector-content--palette .yolo-assistant-selector-item-name {
-  font-size: var(--font-ui-smaller);
+  font-size: var(--yolo-font-meta);
   font-weight: var(--font-medium);
   color: var(--text-normal);
   overflow: hidden;
@@ -390,7 +303,7 @@ button.yolo-assistant-selector-item-main {
   align-items: center;
   gap: 8px;
   margin-top: 3px;
-  font-size: var(--font-smallest);
+  font-size: var(--yolo-font-meta);
   color: var(--text-muted);
   font-family: var(--font-monospace);
   min-width: 0;
@@ -463,14 +376,6 @@ button.yolo-assistant-selector-action-btn:hover {
   outline-offset: 1px;
 }
 
-/* In workspace-floating mode actions stay (Default is also editable),
-   but allow the tool-count chip to wrap below model id on narrow widths. */
-.yolo-assistant-selector-content--palette.yolo-assistant-selector-content--workspace-floating
-  .yolo-assistant-selector-item-meta {
-  flex-wrap: wrap;
-  row-gap: 2px;
-}
-
 .yolo-assistant-selector-footer {
   border-top: 1px solid color-mix(in srgb, var(--text-muted) 16%, transparent);
   margin-top: var(--size-2-1);
@@ -486,7 +391,7 @@ button.yolo-assistant-selector-footer-btn {
   box-sizing: border-box !important;
   padding: 5px 8px !important;
   border-radius: var(--radius-s) !important;
-  font-size: var(--font-ui-smaller) !important;
+  font-size: var(--yolo-font-meta) !important;
   color: var(--text-normal) !important;
   cursor: pointer !important;
   background: transparent !important;
@@ -592,7 +497,7 @@ button.yolo-assistant-selector-footer-btn:hover {
 
 .yolo-icon-picker-content h2 {
   margin: 0 0 var(--size-4-4) 0;
-  font-size: var(--font-ui-medium);
+  font-size: var(--yolo-font-title);
   font-weight: 600;
   color: var(--text-normal);
 }
@@ -610,7 +515,7 @@ button.yolo-assistant-selector-footer-btn:hover {
   border: none;
   border-bottom: 2px solid transparent;
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
   font-weight: 500;
   cursor: pointer;
   transition: all 0.2s ease;
@@ -684,7 +589,7 @@ button.yolo-assistant-selector-footer-btn:hover {
   border-radius: var(--radius-s);
   background: var(--background-primary);
   color: var(--text-normal);
-  font-size: var(--font-ui-medium);
+  font-size: var(--yolo-font-title);
 }
 
 .yolo-icon-picker-emoji-input:focus {
@@ -709,12 +614,6 @@ button.yolo-assistant-selector-footer-btn:hover {
 
 /* ==================== Emoji Icon Styles (No Background) ==================== */
 
-/* 助手选择器当前图标 - emoji 无背景 */
-.yolo-assistant-selector-current-icon:has(.yolo-icon-emoji) {
-  background: none;
-  box-shadow: none;
-}
-
 /* 助手选择器列表项图标 - emoji 无背景 */
 .yolo-assistant-selector-item-icon:has(.yolo-icon-emoji) {
   background: none;
@@ -728,21 +627,26 @@ button.yolo-assistant-selector-footer-btn:hover {
   align-items: center;
   justify-content: center;
   line-height: 1;
+  /* 字形尺寸：画在固定尺寸盒子里，不属于文字层级（见 tokens/typography.css） */
   font-size: 16px;
 }
 
 .yolo-icon-emoji[data-size='14'] {
+  /* 字形尺寸：画在固定尺寸盒子里，不属于文字层级（见 tokens/typography.css） */
   font-size: 14px;
 }
 
 .yolo-icon-emoji[data-size='20'] {
+  /* 字形尺寸：画在固定尺寸盒子里，不属于文字层级（见 tokens/typography.css） */
   font-size: 20px;
 }
 
 .yolo-icon-emoji[data-size='16'] {
+  /* 字形尺寸：画在固定尺寸盒子里，不属于文字层级（见 tokens/typography.css） */
   font-size: 16px;
 }
 
 .yolo-icon-emoji[data-size='24'] {
+  /* 字形尺寸：画在固定尺寸盒子里，不属于文字层级（见 tokens/typography.css） */
   font-size: 24px;
 }

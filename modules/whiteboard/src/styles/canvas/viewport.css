@@ -13,13 +13,13 @@
   /* Dot grid. This rule owns the dot's size and colour only — its spacing
    * (background-size) and origin (background-position) are written every
    * frame by canvas.ts's applyGrid(), which is what keeps the lattice
-   * anchored to world coordinates through pan and zoom. --canvas-dot-pattern
-   * is Obsidian's own canvas dot colour, so a theme that restyles Canvas
-   * restyles this too. The 0.7px radius is likewise Obsidian Canvas's, read
-   * off the <circle> in its svg.canvas-background pattern. */
+   * anchored to world coordinates through pan and zoom. The colour is the
+   * board's own (root.css), a faint share of the text colour so it sits as
+   * far back on a dark board as on a light one. The 0.7px radius is Obsidian
+   * Canvas's, read off the <circle> in its svg.canvas-background pattern. */
   background-image: radial-gradient(
     circle at 0.7px 0.7px,
-    var(--canvas-dot-pattern, var(--background-modifier-border)) 0.7px,
+    color-mix(in srgb, var(--text-normal) 14%, transparent) 0.7px,
     transparent 0
   );
 }
@@ -30,19 +30,17 @@
   outline: none;
 }
 
-/* What a pan captures the pointer on, and the only place its cursor lives.
- * Blink takes the cursor from the capturing element for as long as the
- * capture lasts, so an empty, pointer-transparent box with this one rule *is*
- * the gesture's cursor — and because it never changes, a pan changes no style
- * at all. The rule used to be a class on the viewport; `cursor` is inherited,
- * and flipping it there restyled every card and every edge path and label on
- * the board, ~130ms each way on a 3000-edge board (see
- * cameraController.ts's beginPan). */
+/* What every gesture holds the pointer on, and the only place its cursor
+ * lives (ui/canvas/pointerHold.ts). Blink takes the cursor from the element
+ * holding the capture for as long as it lasts, so this empty,
+ * pointer-transparent box *is* the gesture's cursor — the one the gesture
+ * told it, the closed hand unless it said otherwise — and telling it one
+ * restyles nothing else: it has no descendants. */
 .yolo-whiteboard-pan-capture {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  cursor: grabbing;
+  cursor: var(--yolo-whiteboard-held-cursor, grabbing);
 }
 
 /* Space held (interactionController.ts's armSpacePan): the same box takes the pointer over
@@ -173,7 +171,7 @@
 .yolo-whiteboard-landing-body {
   padding: 2px 4px;
   color: var(--text-normal);
-  font-size: 13px;
+  font-size: var(--yolo-whiteboard-card-font-size);
   line-height: var(--line-height-normal);
   overflow-wrap: anywhere;
   opacity: 0.8;

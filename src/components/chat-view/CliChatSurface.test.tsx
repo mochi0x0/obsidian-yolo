@@ -42,6 +42,13 @@ jest.mock('../../contexts/plugin-context', () => ({
   usePlugin: () => ({ manifest: { id: 'yolo' } }),
 }))
 
+let mockShowResponseInfo: boolean | undefined
+jest.mock('../../contexts/settings-context', () => ({
+  useSettings: () => ({
+    settings: { chatOptions: { showResponseInfo: mockShowResponseInfo } },
+  }),
+}))
+
 jest.mock('./UserMessageCard', () => ({
   __esModule: true,
   default: ({
@@ -108,7 +115,7 @@ const mockedAssistantGroup = jest.fn(
     showDeleteAction?: boolean
     showBranchAction?: boolean
     showQuoteAction?: boolean
-    conversationRunSummary?: { anchorMessageId?: string }
+    turn?: { isEnd: boolean; runState: string }
   }) => {
     const { useChatRuntimeActions } = jest.requireActual(
       './chat-runtime-actions-context',
@@ -376,6 +383,7 @@ describe('CliChatSurface', () => {
   })
 
   it('exposes the supported CLI assistant actions and inline metrics', () => {
+    mockShowResponseInfo = true
     const snapshot = makeSnapshot({
       messages: [makeUser('user-1', 'Prompt'), assistant, tool],
     })
@@ -396,6 +404,19 @@ describe('CliChatSurface', () => {
     expect(html).not.toContain('Delete')
     expect(html).not.toContain('Branch')
     expect(html).toContain('Quote')
+    mockShowResponseInfo = undefined
+  })
+
+  it('hides the reply stats unless the user turned them on', () => {
+    mockShowResponseInfo = undefined
+    const html = renderSurface(
+      makeSnapshot({
+        messages: [makeUser('user-1', 'Prompt'), assistant, tool],
+      }),
+    )
+
+    expect(html).toContain('Copy message')
+    expect(html).not.toContain('Inline info')
   })
 
   it('assembles the CLI user-message preset without host-only controls', () => {
@@ -460,12 +481,13 @@ describe('CliChatSurface', () => {
     )
 
     expect(mockedAssistantGroup).toHaveBeenCalledTimes(1)
-    expect(
-      mockedAssistantGroup.mock.calls[0]?.[0].conversationRunSummary,
-    ).toBeUndefined()
+    expect(mockedAssistantGroup.mock.calls[0]?.[0].turn).toMatchObject({
+      isEnd: true,
+      runState: 'settled',
+    })
   })
 
-  it('binds the running turn after its own assistant group appears', () => {
+  it('runs only the latest turn, each turn ending on its own group', () => {
     const currentAssistant: ChatAssistantMessage = {
       role: 'assistant',
       id: 'assistant-current',
@@ -491,9 +513,13 @@ describe('CliChatSurface', () => {
     const currentGroup = mockedAssistantGroup.mock.calls.find(
       ([props]) => props.messages[0]?.id === 'assistant-current',
     )?.[0]
-    expect(previousGroup?.conversationRunSummary).toBeUndefined()
-    expect(currentGroup?.conversationRunSummary).toMatchObject({
-      anchorMessageId: 'user-current',
+    expect(previousGroup?.turn).toMatchObject({
+      isEnd: true,
+      runState: 'settled',
+    })
+    expect(currentGroup?.turn).toMatchObject({
+      isEnd: true,
+      runState: 'streaming',
     })
   })
 

@@ -9,6 +9,7 @@ export const it: DeepPartial<TranslationKeys> = {
     openNewChatTab: 'Apri nuova chat (nuova scheda)',
     openNewChatSplit: 'Apri nuova chat (divisione destra)',
     openNewChatWindow: 'Apri nuova chat (nuova finestra)',
+    openSparkle: 'Apri Sparkle',
     openChatHistory: 'Apri cronologia chat',
     exportCurrentConversationToVault:
       'Esporta la conversazione attuale nel vault',
@@ -75,100 +76,65 @@ export const it: DeepPartial<TranslationKeys> = {
   },
 
   sidebar: {
-    tabs: {
-      chat: 'Chat',
-      agent: 'Agent',
-      composer: 'Sparkle',
-    },
     runtimeSelector: {
-      modeAccessibleLabel: 'Modalità chat',
-      chatLabel: 'Agent',
-      cliLabel: 'CLI',
-      chatDescription: 'Chat integrata di YOLO',
-      cliDescription: 'Usa CLI per attività',
-      accessibleLabel: 'Provider CLI: {runtime}',
-      menuLabel: 'Provider CLI',
       claudeCodeLabel: 'Claude Code',
       claudeCodeShortLabel: 'CC',
       codexLabel: 'Codex',
+      codexShortLabel: 'Cx',
       hermesLabel: 'Hermes',
+      hermesShortLabel: 'He',
       piLabel: 'Pi',
+      piShortLabel: 'Pi',
       ompLabel: 'omp',
-      variantToggleHint:
-        'Passa tra {base} e {variant} — cambiare canale avvia una nuova sessione',
+      ompShortLabel: 'Om',
       grokLabel: 'Grok',
+      grokShortLabel: 'Gk',
       codebuddyLabel: 'CodeBuddy',
       codebuddyShortLabel: 'CB',
+      antigravityLabel: 'Antigravity',
+      antigravityShortLabel: 'AG',
+      opencodeLabel: 'OpenCode',
+      opencodeShortLabel: 'OC',
     },
     chatList: {
-      searchPlaceholder: 'Cerca conversazioni',
       empty: 'Nessuna conversazione',
       noTaskConversations: 'Nessuna conversazione di attività',
-      historySections: 'Categorie di conversazioni',
-      myConversations: 'Le mie conversazioni',
       taskConversations: 'Conversazioni di attività',
       taskConversationSources: 'Origini delle conversazioni di attività',
       allSources: 'Tutte',
       externalAgent: 'Agent esterno',
-      current: 'Attuale',
       pinConversation: 'Fissa',
       unpinConversation: 'Rimuovi fissaggio',
       retryTitle: 'Riprova titolo',
       archived: 'Archiviate',
       hideArchived: 'Nascondi archiviate',
+      dropToPin: 'Trascina qui per fissare',
       exportConversation: 'Esporta conversazione nel vault',
       exportShort: 'Esporta',
       moreActions: 'Altre azioni',
       confirmDelete: 'Clicca di nuovo per eliminare',
-      openHistory: 'Cronologia chat',
-      legend: {
-        navigate: 'Naviga',
-        open: 'Apri',
-        delete: 'Elimina',
-        pin: 'Fissa',
-        rename: 'Rinomina',
+      groups: {
+        pinned: 'Fissate',
+        conversations: 'Chat',
+        today: 'Oggi',
+        yesterday: 'Ieri',
+        week: 'Ultimi 7 giorni',
+        month: 'Ultimi 30 giorni',
+        older: 'Meno recenti',
       },
+    },
+    chatSidebar: {
+      title: 'YOLO',
+      search: 'Cerca conversazioni',
+      closeSearch: 'Chiudi ricerca',
+      open: 'Apri barra laterale',
+      close: 'Chiudi barra laterale',
+      collapse: 'Comprimi barra laterale',
+      expand: 'Espandi barra laterale',
     },
     chat: {
       exportSuccess: 'Chat esportata in {path}',
       exportError: 'Impossibile esportare la conversazione',
-    },
-    composer: {
-      title: 'Sparkle',
-      subtitle:
-        'Configura i parametri di continuazione e il contesto prima di generare.',
-      backToChat: 'Torna alla chat',
-      modelSectionTitle: 'Modello',
-      contextSectionTitle: 'Fonti di contesto',
-      ragToggle: 'Abilita recupero con embeddings',
-      ragToggleDesc:
-        'Recupera note simili tramite embeddings prima di generare nuovo testo.',
-      sections: {
-        modelWithPrompt: {
-          title: 'Modello e prompt',
-        },
-        model: {
-          title: 'Selezione modello',
-          desc: 'Scegli quale modello alimenta queste attività.',
-        },
-        parameters: {
-          title: 'Parametri',
-          desc: 'Regola i parametri per il modello usato in questa vista.',
-        },
-        context: {
-          title: 'Gestione contesto',
-          desc: 'Dai priorità alle fonti di contenuto referenziate quando questa vista viene eseguita.',
-        },
-      },
-      continuationPrompt: 'Prompt di sistema per continuazione',
-      maxContinuationChars: 'Caratteri massimi di continuazione',
-      referenceRulesPlaceholder:
-        'Seleziona le cartelle il cui contenuto deve essere completamente iniettato.',
-      knowledgeBaseTitle: 'Base di conoscenza',
-      knowledgeBasePlaceholder:
-        'Seleziona cartelle o file usati come ambito di recupero (lascia vuoto per tutti).',
-      knowledgeBaseHint:
-        "Abilita la ricerca embeddings per limitare l'ambito di recupero.",
     },
   },
 
@@ -222,9 +188,12 @@ export const it: DeepPartial<TranslationKeys> = {
       defaultChatModel: 'Modello chat predefinito',
       defaultChatModelDesc:
         'Scegli il modello che vuoi usare per la chat nella barra laterale.',
+      autoTitle: 'Abilita la denominazione automatica delle conversazioni',
+      autoTitleDesc:
+        'Un modello assegna un titolo a ogni conversazione dal primo messaggio. Se disattivato, le conversazioni restano senza titolo finché non le rinomini.',
       chatTitleModel: 'Modello per titolo conversazione',
       chatTitleModelDesc:
-        'Scegli il modello usato per assegnare automaticamente un nome alle conversazioni.',
+        'Scegli il modello usato per assegnare automaticamente un nome alle conversazioni. Seguendo il modello predefinito si usa il modello chat predefinito.',
       streamFallbackRecovery: 'Abilita recupero automatico',
       streamFallbackRecoveryDesc:
         'Quando la richiesta primaria in streaming scade o fallisce, esegue un secondo tentativo in modalita non streaming.',
@@ -382,6 +351,20 @@ export const it: DeepPartial<TranslationKeys> = {
           impact:
             'Disattivandolo, l’agente Claude Code e i modelli che usano l’accesso Claude Code non sono disponibili.',
         },
+        mathjaxEngine: {
+          name: 'Motore delle formule',
+          description:
+            'Impagina le formule perché le schede della lavagna con formule siano disegnate come le altre.',
+          impact:
+            'Disattivandolo, le schede della lavagna con formule restano nella vista nota, più lenta.',
+        },
+        visualEngine: {
+          name: 'Motore delle visualizzazioni',
+          description:
+            "Mostra i grafici, le simulazioni e gli schizzi interattivi che l'assistente disegna nella chat.",
+          impact:
+            'Disattivandolo, queste visualizzazioni risultano non disponibili nella chat.',
+        },
         statuses: {
           missing: 'In attesa di installazione',
           downloading: 'Download in corso',
@@ -491,6 +474,9 @@ export const it: DeepPartial<TranslationKeys> = {
       chatFontScale: 'Scala interfaccia chat',
       chatFontScaleDesc:
         "Regola la scala complessiva dell'interfaccia chat (predefinito 100%).",
+      showResponseInfo: 'Mostra statistiche della risposta',
+      showResponseInfoDesc:
+        'Mostra uso dei token, velocità di generazione e durata sotto ogni risposta.',
     },
     assistants: {
       editAssistant: 'Modifica assistente',
@@ -751,6 +737,12 @@ export const it: DeepPartial<TranslationKeys> = {
       codebuddyCliPathName: 'Percorso CLI di CodeBuddy',
       codebuddyCliPathDesc:
         'Percorso personalizzato dell\'eseguibile codebuddy — incolla l\'output di "which codebuddy" ("where codebuddy" su Windows). Lascia vuoto per il rilevamento automatico. Salvato solo su questo dispositivo.',
+      antigravityCliPathName: 'Percorso CLI di Antigravity',
+      antigravityCliPathDesc:
+        'Percorso personalizzato dell\'eseguibile agy — incolla l\'output di "which agy" ("where agy" su Windows). Lascia vuoto per il rilevamento automatico. Salvato solo su questo dispositivo.',
+      opencodeCliPathName: 'Percorso CLI di OpenCode',
+      opencodeCliPathDesc:
+        'Percorso personalizzato dell\'eseguibile opencode — incolla l\'output di "which opencode" ("where opencode" su Windows). Lascia vuoto per il rilevamento automatico. Salvato solo su questo dispositivo.',
       cliPathMissing:
         'Questo percorso non esiste su questo dispositivo; verrà usato il rilevamento automatico.',
       autoContextCompactionBlockTitle: 'Compattazione contesto',
@@ -1372,8 +1364,7 @@ export const it: DeepPartial<TranslationKeys> = {
       desc: 'Gestisci i server MCP per configurare le capacità degli strumenti personalizzati.',
       warning:
         'Avviso: i server MCP possono eseguire codice arbitrario. Aggiungi solo server di cui ti fidi.',
-      notSupportedOnMobile:
-        'Gli strumenti personalizzati (MCP) non sono supportati su mobile',
+      desktopOnly: 'Solo desktop',
       mcpServers: 'Server MCP',
       addServer: 'Aggiungi server strumenti personalizzati (MCP)',
       serverName: 'Nome server',
@@ -1569,11 +1560,11 @@ export const it: DeepPartial<TranslationKeys> = {
       pluginUpdateModeAutoDesc:
         'Le nuove versioni vengono scaricate e installate automaticamente, poi mostrate con le note di rilascio. Si ricarica solo YOLO, non Obsidian, e attende la fine delle attività AI in corso.',
       pluginUpdateModeAutoDescUnavailable:
-        'I moduli si aggiornano automaticamente. Il Core non può installarsi da solo su questo dispositivo, quindi le nuove versioni vengono comunque segnalate con un collegamento ai plugin della community.',
+        'I moduli si aggiornano automaticamente. Il Core non può installarsi da solo su questo dispositivo e YOLO non è nella directory della community di Obsidian, quindi usa BRAT per tenere aggiornato il Core.',
       pluginUpdateModeNotifyDesc:
         'Le nuove versioni vengono segnalate e scaricate in background, pronte da installare quando confermi.',
       pluginUpdateModeOffDesc:
-        'Nessun avviso e nessun download. Aggiorna manualmente dai plugin della community o da Impostazioni → Moduli.',
+        'Le nuove versioni non vengono segnalate. Aggiorna i moduli manualmente da Impostazioni → Moduli e il Core con BRAT o con un download manuale.',
       resetSettings: 'Ripristina impostazioni',
       resetSettingsDesc:
         'Ripristina tutte le impostazioni ai valori predefiniti.',
@@ -1690,6 +1681,84 @@ export const it: DeepPartial<TranslationKeys> = {
   },
 
   chat: {
+    agentPicker: {
+      search: 'Cerca agenti',
+      yoloGroup: 'YOLO',
+      cliGroup: 'CLI',
+      pin: 'Fissa {name} nella barra laterale',
+      unpin: 'Rimuovi {name} dai fissati',
+      unpinShort: 'Rimuovi dai fissati',
+      pinLimit: 'Al massimo {count} agenti fissati: rimuovine uno prima',
+      profileCount: '{count} profili',
+      newChatWith: 'Nuova chat con {name}',
+      newChatWithAgent: 'Nuova chat con un agente',
+    },
+    projects: {
+      section: 'Progetti',
+      newTitle: 'Nuovo progetto',
+      editTitle: 'Impostazioni progetto',
+      name: 'Nome',
+      namePlaceholder: 'es. Tesi',
+      appearance: 'Icona',
+      workspace: 'Area di lavoro',
+      defaultAgent: 'Agente predefinito',
+      followCurrentAgent: 'Agente corrente',
+      clearDefaultAgent: "Usa l'agente corrente",
+      instructions: 'Istruzioni del progetto',
+      deleteTitle: 'Elimina progetto',
+      deleteMessage:
+        'Le sue conversazioni vengono mantenute e tornano in Recenti.',
+      create: 'Crea progetto',
+      noConversations: 'Ancora nessuna conversazione',
+      moveToProject: 'Sposta nel progetto',
+      removeFromProject: 'Rimuovi dal progetto',
+      wholeVault: 'Intero vault',
+      memory: 'Memoria del progetto',
+      running: 'In esecuzione',
+      waiting: 'In attesa di te',
+      showMore: 'Mostra altre {count}',
+      showLess: 'Mostra meno',
+      excluded: 'Escluso',
+      accessibleFiles: '{matched} / {total} file accessibili',
+      editAppearance: 'Cambia icona e colore',
+      appearanceIcon: 'Icona',
+      appearanceColor: 'Colore',
+      customColor: 'Colore personalizzato',
+      colors: {
+        blue: 'Blu',
+        violet: 'Viola',
+        teal: 'Verde acqua',
+        green: 'Verde',
+        amber: 'Ambra',
+        terracotta: 'Terracotta',
+        rose: 'Rosa',
+        slate: 'Ardesia',
+      },
+      noDefaultAgent: 'Non impostato',
+      instructionsExists:
+        'Esiste · ogni conversazione del progetto lo legge, con le ![[note]] incorporate per intero',
+      instructionsEmpty: 'Nessuna istruzione del progetto',
+      instructionsCreateAt: 'Crea {path}',
+      instructionsCreate: 'Crea',
+      instructionsNeedFolder:
+        "L'area di lavoro è l'intero vault: scegli prima una cartella per crearlo lì",
+      open: 'Apri',
+      justNow: 'proprio ora',
+      conversationCount: '{count} conversazioni',
+      runningCount: '{count} in esecuzione',
+      more: 'Altro',
+      conversations: 'Conversazioni',
+      select: 'Seleziona',
+      selectedCount: '{count} selezionate',
+      confirmDeleteSelected: 'Clicca di nuovo per eliminarne {count}',
+      noConversationsHint:
+        'Le conversazioni avviate qui appartengono a questo progetto.',
+      openInObsidian: 'Apri in Obsidian',
+      memoryCount: '{count} voci',
+      memoryEmpty:
+        'Gli agenti annotano qui i fatti duraturi su questo progetto mentre lavori.',
+      viewMemory: 'Visualizza e gestisci',
+    },
     ribbonMenu: {
       openInSidebar: 'Apri nella barra laterale',
       openInTab: 'Apri in una scheda',
@@ -1710,8 +1779,6 @@ export const it: DeepPartial<TranslationKeys> = {
       title: 'Contesto',
       fullLabel: '{{percent}} pieno',
       tokensSuffix: 'token',
-      localEstimateCaption:
-        'Stima locale — può differire dal conteggio del server.',
       unknownMaxHint:
         'Imposta i token della finestra di contesto nelle impostazioni del modello per vedere la percentuale di utilizzo.',
       error: 'Stima fallita',
@@ -1749,7 +1816,6 @@ export const it: DeepPartial<TranslationKeys> = {
     newChat: 'Nuova chat',
     untitledConversation: 'Nuova chat',
     paneTitle: {
-      renameAriaLabel: 'Clicca per rinominare la conversazione',
       editingAriaLabel: 'Modifica del titolo della conversazione',
     },
     paneMenu: {
@@ -1763,6 +1829,14 @@ export const it: DeepPartial<TranslationKeys> = {
       title: 'Navigatore messaggi',
       itemAriaLabel: 'Vai al messaggio {index}: {label}',
       emptyMessage: 'Messaggio vuoto',
+    },
+    visual: {
+      waiting: 'La visualizzazione appare quando la risposta è completa',
+      incomplete: 'Questa visualizzazione non è stata completata',
+      loading: 'Preparazione della visualizzazione…',
+      failed: 'Impossibile mostrare la visualizzazione',
+      frameTitle: 'Visualizzazione interattiva',
+      viewSource: 'Mostra sorgente',
     },
     mermaidControls: {
       open: 'Apri visualizzatore diagramma',
@@ -1834,6 +1908,7 @@ export const it: DeepPartial<TranslationKeys> = {
     regenerate: 'Rigenera',
     reasoning: 'Ragionamento',
     reasonedFor: 'Ha ragionato per {{seconds}} s',
+    autoRetrying: 'Provider occupato, nuovo tentativo ({attempt}/{max})...',
     annotations: 'Annotazioni',
     vaultSources: 'Fonti dal vault ({count})',
     pdfReferenceNoPreview: '(PDF: clicca il titolo per aprire la pagina)',
@@ -1916,9 +1991,6 @@ export const it: DeepPartial<TranslationKeys> = {
       sessionFallbackDividerDescription:
         'L\'agente originale "{profile}" non è disponibile, quindi questa conversazione è passata al profilo predefinito: i messaggi precedenti non fanno parte della sua memoria.',
       sessionFallbackUnknownProfile: 'precedente',
-    },
-    hermesProfileSelector: {
-      accessibleLabel: 'Profilo Hermes: {profile}',
     },
     cliControls: {
       defaultModel: 'Modello predefinito di {provider}',
@@ -2007,8 +2079,6 @@ export const it: DeepPartial<TranslationKeys> = {
         'Attendi che la risposta corrente finisca prima di compattare il contesto.',
       waitingApproval:
         "Gestisci prima l'approvazione dello strumento in sospeso, poi compatta il contesto.",
-      autoFailed:
-        'Compattazione automatica non riuscita. Invio con il contesto precedente.',
     },
     todoPanel: {
       summaryPlanning: '{count} attivita da iniziare',
@@ -2147,6 +2217,8 @@ export const it: DeepPartial<TranslationKeys> = {
         mcp: 'Impossibile raggiungere il server MCP. Verifica che sia in esecuzione.',
         stream:
           'La trasmissione della risposta si e interrotta. Controlla la stabilita della rete o riprova.',
+        timeout:
+          'Il modello non ha risposto entro il timeout della richiesta. Con un contesto lungo o un modello locale lento, aumenta il timeout della richiesta primaria nelle impostazioni.',
         network:
           'Impossibile raggiungere il server. Controlla la rete o le impostazioni del proxy.',
         proxy:
@@ -2224,6 +2296,9 @@ export const it: DeepPartial<TranslationKeys> = {
       allow: 'Consenti',
       reject: 'Rifiuta',
       abort: 'Interrompi',
+      awaitingReview:
+        "In attesa della tua revisione delle modifiche nell'editor",
+      goToReview: 'Vai alla revisione',
       alwaysAllowThisTool: 'Consenti sempre questo strumento',
       allowForThisChat: 'Consenti per questa chat',
       outsideVaultNotice: 'Questo percorso è fuori dal vault: {path}',
@@ -2300,18 +2375,6 @@ export const it: DeepPartial<TranslationKeys> = {
         rejectAll: 'Rifiuta tutto',
         viewDetails: 'Vedi parametri',
       },
-    },
-    conversationSettings: {
-      openAria: 'Impostazioni conversazione',
-      chatMemory: 'Memoria chat',
-      maxContext: 'Contesto massimo',
-      sampling: 'Parametri di campionamento',
-      temperature: 'Temperatura',
-      topP: 'Top p',
-      streaming: 'Streaming',
-      geminiTools: 'Strumenti Gemini',
-      webSearch: 'Ricerca web',
-      urlContext: 'Contesto URL',
     },
     notification: {
       approvalTitle: 'YOLO richiede la tua conferma',
@@ -2434,12 +2497,12 @@ export const it: DeepPartial<TranslationKeys> = {
     revertedChange: 'Modifica ripristinata',
     mergedBoth: 'Entrambe unite',
     undo: 'Annulla',
+    openReviewFailed:
+      'Impossibile aprire il file di destinazione per rivedere le modifiche.',
   },
 
   quickAsk: {
     selectAssistant: 'Seleziona un assistente',
-    noAssistant: 'Nessun assistente',
-    noAssistantDescription: 'Usa prompt di sistema predefinito',
     navigationHint: '↑↓ per navigare, Invio per selezionare, Esc per annullare',
     inputPlaceholder: 'Fai una domanda...',
     continuePlaceholder:
@@ -2560,7 +2623,7 @@ export const it: DeepPartial<TranslationKeys> = {
     downloadFailed: 'Download non riuscito',
     installFailed: 'Installazione non riuscita',
     viewOnGitHub: 'Vedi su GitHub',
-    updateInCommunityPlugins: 'Aggiorna dai plugin community',
+    openInstallGuide: 'Come aggiornare',
     manualInstallOnGitHub:
       'Non riesci ad aggiornare? Installa manualmente da GitHub',
     modulesFollowedCore: '{modules} aggiornato insieme a YOLO',

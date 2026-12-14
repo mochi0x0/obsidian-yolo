@@ -6,13 +6,15 @@ import {
 import { ToolCallResponseStatus } from '../../types/tool-call.types'
 
 import { backgroundTaskCompletionBus } from './background-task/completion-bus'
+import { CHAT_RUN } from './run-kind'
 import {
+  type AgentConversationState,
   AgentSessionService,
   RUNNING_PERSIST_MIN_INTERVAL_MS,
+  buildAgentConversationRunSummary,
   mergeVisibleMessages,
   resolveVisibleHistoryPrefix,
 } from './service'
-import { subagentRuntimeRegistry } from './subagent/runtime-registry'
 import { subagentTaskRegistry } from './subagent/task-registry'
 import type { SubagentTaskRecord } from './subagent/types'
 import { AgentRuntimeRunInput } from './types'
@@ -39,7 +41,6 @@ type AgentServiceInternals = {
   foregroundToolAbortersByConversation: Map<string, unknown>
   persistTimers: Map<string, unknown>
   pendingBackgroundTaskResults: Map<string, unknown>
-  autoRunScheduled: Set<string>
   pendingUserMessagesByKey: Map<string, unknown>
   continuationScheduledByKey: Set<string>
 }
@@ -157,6 +158,7 @@ describe('AgentSessionService abort handling', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-1',
         messages: [createStreamingMessages()[0]],
         abortSignal: abortController.signal,
@@ -207,6 +209,7 @@ describe('AgentSessionService abort handling', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-2',
         messages: [createStreamingMessages()[0]],
         abortSignal: abortController.signal,
@@ -288,6 +291,7 @@ describe('AgentSessionService abort handling', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-3',
         branchId: 'branch-b',
         sourceUserMessageId: 'user-1',
@@ -352,6 +356,7 @@ describe('AgentSessionService abort handling', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-parallel',
         messages: [createStreamingMessages()[0]],
         mcpManager: { abortToolCall: mcpAbortToolCall },
@@ -921,6 +926,7 @@ const buildBaseRunInput = (
   messages: ChatMessage[],
 ): AgentRuntimeRunInput =>
   ({
+    runKind: CHAT_RUN,
     conversationId,
     messages,
   }) as unknown as AgentRuntimeRunInput
@@ -980,7 +986,7 @@ const makeCompletedSubagentResultMessage = (): ChatMessage => ({
 })
 
 const makeFailedSubagentTaskRecord = (): SubagentTaskRecord => {
-  const liveTranscript: ChatMessage[] = [
+  const transcript: ChatMessage[] = [
     {
       role: 'assistant',
       id: 'subagent-assistant-1',
@@ -1001,7 +1007,6 @@ const makeFailedSubagentTaskRecord = (): SubagentTaskRecord => {
     createdAt: 1,
     completedAt: 2,
     prompt: 'Investigate failure',
-    liveTranscript,
     activityLog: '[error] failed',
     abortController: new AbortController(),
     result: {
@@ -1013,6 +1018,7 @@ const makeFailedSubagentTaskRecord = (): SubagentTaskRecord => {
       toolUseCount: 0,
       prompt: 'Investigate failure',
       modelName: 'test-model',
+      transcript,
     },
   }
 }
@@ -1049,7 +1055,6 @@ describe('AgentSessionService dropConversation', () => {
       abort: foregroundAbort,
     })
 
-    internals.autoRunScheduled.add('conv-drop')
     internals.pendingBackgroundTaskResults.set('conv-drop', [])
     internals.pendingUserMessagesByKey.set('conv-drop::default', [
       makeUserMessage('queued-1', 'queued'),
@@ -1072,7 +1077,6 @@ describe('AgentSessionService dropConversation', () => {
     })
     expect(internals.conversationEntries.has('conv-drop')).toBe(false)
     expect(internals.persistTimers.has('conv-drop')).toBe(false)
-    expect(internals.autoRunScheduled.has('conv-drop')).toBe(false)
     expect(internals.pendingBackgroundTaskResults.has('conv-drop')).toBe(false)
     expect(internals.pendingUserMessagesByKey.has('conv-drop::default')).toBe(
       false,
@@ -1162,6 +1166,7 @@ describe('AgentSessionService dropConversation', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-running-drop',
         messages: [userMessage],
         mcpManager: { abortToolCall },
@@ -1225,9 +1230,6 @@ describe('AgentSessionService dropConversation', () => {
       expect(internals.conversationEntries.has(record.conversationId)).toBe(
         false,
       )
-      expect(
-        subagentTaskRegistry.get(record.taskId)?.liveTranscript,
-      ).toBeUndefined()
       expect(
         subagentTaskRegistry.get(record.taskId)?.result?.transcript,
       ).toBeUndefined()
@@ -1464,7 +1466,6 @@ describe('AgentSessionService main activity summary', () => {
     })
 
     expect(service.getConversationRunSummary('conv-live')).toMatchObject({
-      anchorMessageId: 'u1',
       isRunning: true,
       isActive: true,
       isAbortable: true,
@@ -1485,7 +1486,6 @@ describe('AgentSessionService main activity summary', () => {
       makeToolMessage(ToolCallResponseStatus.PendingApproval),
     ])
     expect(service.getConversationRunSummary('conv-pending')).toMatchObject({
-      anchorMessageId: 'u1',
       isActive: true,
       isAbortable: true,
       isQueueable: false,
@@ -1498,7 +1498,6 @@ describe('AgentSessionService main activity summary', () => {
       makeToolMessage(ToolCallResponseStatus.AwaitingUserInput),
     ])
     expect(service.getConversationRunSummary('conv-awaiting')).toMatchObject({
-      anchorMessageId: 'u1',
       isActive: true,
       isAbortable: true,
       isQueueable: false,
@@ -1583,7 +1582,7 @@ describe('AgentSessionService main activity summary', () => {
 })
 
 describe('AgentSessionService background subagent results', () => {
-  it('persists live transcript fallback before compacting completed registry records', () => {
+  it("carries a failed run's transcript into the parent before compacting the registry record", () => {
     const service = new AgentSessionService()
     const record = makeFailedSubagentTaskRecord()
     subagentTaskRegistry.register(record)
@@ -1603,11 +1602,8 @@ describe('AgentSessionService background subagent results', () => {
       expect(subagentResult).toMatchObject({
         role: 'subagent_result',
         taskId: record.taskId,
-        transcript: record.liveTranscript,
+        transcript: record.result?.transcript,
       })
-      expect(
-        subagentTaskRegistry.get(record.taskId)?.liveTranscript,
-      ).toBeUndefined()
       expect(
         subagentTaskRegistry.get(record.taskId)?.result?.transcript,
       ).toBeUndefined()
@@ -1678,6 +1674,145 @@ const makeAssistantToolMessages = ({
   ]
 }
 
+describe('AgentSessionService background results carry the turn on', () => {
+  beforeEach(() => {
+    runtimeInstances.length = 0
+  })
+
+  const pushSubagentResult = (conversationId: string, taskId: string) => {
+    const record = { ...makeFailedSubagentTaskRecord(), conversationId, taskId }
+    subagentTaskRegistry.register(record)
+    backgroundTaskCompletionBus.pushCompleted({
+      kind: 'subagent',
+      taskId,
+      conversationId,
+      record,
+    })
+  }
+
+  const startTurn = (service: AgentSessionService, conversationId: string) =>
+    service.run({
+      conversationId,
+      loopConfig: { maxAutoIterations: 100 },
+      input: buildBaseRunInput(conversationId, [makeUserMessage('u1', 'hi')]),
+    })
+
+  it('continues the turn itself, within the same turn, when a result arrives after the run settled', async () => {
+    const service = new AgentSessionService()
+    service.startBackgroundTaskResultListener()
+    try {
+      const runPromise = startTurn(service, 'conv-bg-idle')
+      runtimeInstances[0].resolveRun()
+      await runPromise
+
+      const published: AgentConversationState[] = []
+      service.subscribe('conv-bg-idle', (state) => published.push(state), {
+        emitCurrent: false,
+      })
+      pushSubagentResult('conv-bg-idle', 'task-bg-idle')
+
+      expect(runtimeInstances).toHaveLength(2)
+      const input = runtimeInstances[1].getRunInput()
+      // History carries on from the result; the replies belong to u1's turn.
+      expect(input?.messages.at(-1)).toMatchObject({ role: 'subagent_result' })
+      expect(input?.sourceUserMessageId).toBe('u1')
+      // No settled frame between the result arriving and the turn going on.
+      expect(published.length).toBeGreaterThan(0)
+      expect(
+        published.every(
+          (state) => buildAgentConversationRunSummary(state).isActive,
+        ),
+      ).toBe(true)
+
+      runtimeInstances[1].resolveRun()
+    } finally {
+      service.stopBackgroundTaskResultListener()
+    }
+  })
+
+  it('carries the turn on with results that arrived while it ran, as the run settles', async () => {
+    const service = new AgentSessionService()
+    service.startBackgroundTaskResultListener()
+    try {
+      const runPromise = startTurn(service, 'conv-bg-running')
+      pushSubagentResult('conv-bg-running', 'task-bg-running')
+      expect(runtimeInstances).toHaveLength(1)
+
+      runtimeInstances[0].resolveRun()
+      await runPromise
+
+      expect(runtimeInstances).toHaveLength(2)
+      expect(runtimeInstances[1].getRunInput()?.messages.at(-1)).toMatchObject({
+        role: 'subagent_result',
+      })
+      expect(
+        service.getConversationRunSummary('conv-bg-running').isActive,
+      ).toBe(true)
+
+      runtimeInstances[1].resolveRun()
+    } finally {
+      service.stopBackgroundTaskResultListener()
+    }
+  })
+
+  it("wakes the turn under the conversation's trust as it is now, not as the turn started", async () => {
+    const service = new AgentSessionService()
+    service.startBackgroundTaskResultListener()
+    try {
+      let yolo = true
+      const runPromise = service.run({
+        conversationId: 'conv-bg-trust',
+        loopConfig: { maxAutoIterations: 100 },
+        input: {
+          ...buildBaseRunInput('conv-bg-trust', [makeUserMessage('u1', 'hi')]),
+          isToolApprovalBypassed: () => yolo,
+        },
+      })
+      runtimeInstances[0].resolveRun()
+      await runPromise
+
+      // The user turns YOLO off after the turn settled; a background result
+      // then wakes it.
+      yolo = false
+      pushSubagentResult('conv-bg-trust', 'task-bg-trust')
+
+      expect(runtimeInstances).toHaveLength(2)
+      expect(
+        runtimeInstances[1].getRunInput()?.isToolApprovalBypassed?.(),
+      ).toBe(false)
+
+      runtimeInstances[1].resolveRun()
+    } finally {
+      service.stopBackgroundTaskResultListener()
+    }
+  })
+
+  it('still wakes the agent with a result that arrives after the user stopped the run', async () => {
+    const service = new AgentSessionService()
+    service.startBackgroundTaskResultListener()
+    try {
+      const runPromise = startTurn(service, 'conv-bg-stopped')
+      service.abortConversation('conv-bg-stopped')
+      const abortError = new Error('aborted')
+      abortError.name = 'AbortError'
+      runtimeInstances[0].rejectRun(abortError)
+      await runPromise
+
+      pushSubagentResult('conv-bg-stopped', 'task-bg-stopped')
+
+      expect(runtimeInstances).toHaveLength(2)
+      const input = runtimeInstances[1].getRunInput()
+      expect(input?.messages.at(-1)).toMatchObject({ role: 'subagent_result' })
+      // The stopped run's abort signal does not carry over and stop it at once.
+      expect(input?.abortSignal).toBeUndefined()
+
+      runtimeInstances[1].resolveRun()
+    } finally {
+      service.stopBackgroundTaskResultListener()
+    }
+  })
+})
+
 describe('AgentSessionService continuation input', () => {
   beforeEach(() => {
     runtimeInstances.length = 0
@@ -1701,6 +1836,7 @@ describe('AgentSessionService continuation input', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-approve-cont',
         messages: [userMessage],
         requestMessages: staleRequestMessages,
@@ -1763,6 +1899,7 @@ describe('AgentSessionService continuation input', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-approve-bashro',
         messages: [userMessage],
         model: { id: 'model-1' },
@@ -1811,6 +1948,7 @@ describe('AgentSessionService continuation input', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-approve-locked',
         messages: [userMessage],
         model: { id: 'model-1' },
@@ -1855,6 +1993,7 @@ describe('AgentSessionService continuation input', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-answer-cont',
         messages: [userMessage],
         requestMessages: staleRequestMessages,
@@ -1988,13 +2127,10 @@ describe('AgentSessionService mid-run user message queue', () => {
     expect(captured?.drainPendingUserMessages).toBeDefined()
     const drained = captured?.drainPendingUserMessages?.()
     expect(drained).toEqual({
-      messages: [queued],
+      messages: [{ ...queued, deliveredMidTurn: true }],
       sourceUserMessageId: queued.id,
     })
     expect(service.peekPendingUserMessages('conv-drain')).toEqual([])
-    expect(
-      service.getConversationRunSummary('conv-drain').anchorMessageId,
-    ).toBe(queued.id)
 
     runtime.resolveRun()
     await runPromise
@@ -2035,7 +2171,7 @@ describe('AgentSessionService mid-run user message queue', () => {
       'enqueued',
     )
     expect(runtime.getRunInput()?.drainPendingUserMessages?.()).toMatchObject({
-      messages: [queued],
+      messages: [{ ...queued, deliveredMidTurn: true }],
     })
 
     // NativeAgentRuntime publishes only its run-local tail here.
@@ -2046,9 +2182,6 @@ describe('AgentSessionService mid-run user message queue', () => {
         .getState('conv-drain-history')
         .messages.map((message) => message.id),
     ).toEqual(['u0', 'a0', 'u1', 'a1', 'u2'])
-    expect(
-      service.getConversationRunSummary('conv-drain-history').anchorMessageId,
-    ).toBe('u2')
 
     runtime.resolveRun()
     await runPromise
@@ -2115,6 +2248,7 @@ describe('AgentSessionService mid-run user message queue', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conv-branch',
         branchId: 'branch-x',
         sourceUserMessageId: 'u1',
@@ -2194,198 +2328,121 @@ describe('AgentSessionService mid-run user message queue', () => {
     expect(service.peekPendingUserMessages('conv-cont')).toEqual([queued])
 
     expect(secondInput?.drainPendingUserMessages?.()).toEqual({
-      messages: [queued],
+      messages: [{ ...queued, deliveredMidTurn: true }],
       sourceUserMessageId: queued.id,
     })
-    expect(service.getConversationRunSummary('conv-cont').anchorMessageId).toBe(
-      queued.id,
-    )
 
     secondRuntime.resolveRun()
   })
 })
 
-describe('AgentSessionService subagent approval routing', () => {
-  type FakeRuntime = {
-    findToolCall: jest.Mock
-    setToolCallResponse: jest.Mock
-    getMessages: jest.Mock
-  }
-
-  const makeFakeRuntime = (toolCallId: string): FakeRuntime => {
-    const messages: ChatMessage[] = [
-      {
-        role: 'tool',
-        id: 'tool-msg-1',
-        metadata: {},
-        toolCalls: [
-          {
-            request: {
-              id: toolCallId,
-              name: 'yolo_local__fs_edit',
-              arguments: undefined,
-            },
-            response: { status: ToolCallResponseStatus.PendingApproval },
-          },
-        ],
-      },
-    ]
-    return {
-      findToolCall: jest.fn().mockImplementation((id: string) => {
-        if (id !== toolCallId) return null
-        return {
-          toolMessage: messages[0],
-          toolCall: (messages[0] as Extract<ChatMessage, { role: 'tool' }>)
-            .toolCalls[0],
-        }
-      }),
-      setToolCallResponse: jest.fn().mockReturnValue(true),
-      getMessages: jest.fn().mockReturnValue(messages),
-    }
-  }
-
-  type FakeMcpManager = {
-    callTool: jest.Mock
-    allowToolForConversation: jest.Mock
-  }
-
-  const makeFakeMcpManager = (): FakeMcpManager => ({
-    callTool: jest.fn().mockResolvedValue({
-      status: ToolCallResponseStatus.Success,
-      data: { type: 'text', text: 'ok' },
-    }),
-    allowToolForConversation: jest.fn(),
-  })
-
-  const registerEntry = ({
-    taskId = 'sub_test',
-    toolCallId = 'tool-call-x',
-  }: { taskId?: string; toolCallId?: string } = {}) => {
-    const runtime = makeFakeRuntime(toolCallId)
-    const mcpManager = makeFakeMcpManager()
-    const resumeRun = jest.fn().mockResolvedValue(undefined)
-    subagentRuntimeRegistry.register({
-      taskId,
-      runtime: runtime as unknown as Parameters<
-        typeof subagentRuntimeRegistry.register
-      >[0]['runtime'],
-      mcpManager: mcpManager as unknown as Parameters<
-        typeof subagentRuntimeRegistry.register
-      >[0]['mcpManager'],
-      parentConversationId: 'conv-parent',
-      parentToolCallId: 'parent-call-1',
-      resumeRun,
-    })
-    return { taskId, toolCallId, runtime, mcpManager, resumeRun }
-  }
-
-  afterEach(() => {
-    for (const entry of subagentRuntimeRegistry.list()) {
-      subagentRuntimeRegistry.unregister(entry.taskId)
-    }
+describe('AgentSessionService subagent conversations', () => {
+  beforeEach(() => {
     runtimeInstances.length = 0
   })
 
-  it('approveToolCall routes to the subagent runtime, executes, and resumes', async () => {
-    const { toolCallId, runtime, mcpManager, resumeRun } = registerEntry()
+  /**
+   * A subagent runs as a headless conversation keyed by its task id. Its
+   * approvals go through the ordinary flow, but "allow for this chat" and the
+   * tool call itself are scoped to the parent conversation it names.
+   */
+  it("scopes a subagent conversation's approvals to its parent conversation", async () => {
     const service = new AgentSessionService()
-
-    const ok = await service.approveToolCall({
-      conversationId: 'irrelevant-parent-conv',
-      toolCallId,
+    const userMessage = makeUserMessage('u1', 'child task')
+    const allowToolForConversation = jest.fn()
+    const callTool = jest.fn().mockResolvedValue({
+      status: ToolCallResponseStatus.Success,
+      data: { type: 'text', text: 'ok' },
     })
 
-    expect(ok).toBe(true)
-    expect(mcpManager.callTool).toHaveBeenCalledWith(
-      expect.objectContaining({
-        name: 'yolo_local__fs_edit',
-        id: toolCallId,
-        conversationId: 'conv-parent',
+    const runPromise = service.run({
+      conversationId: 'sub_task',
+      loopConfig: { maxAutoIterations: 100 },
+      persistState: false,
+      activity: { kind: 'subagent', title: 'Child task' },
+      input: {
+        runKind: { kind: 'subagent', systemPrompt: 'sub' },
+        conversationId: 'sub_task',
+        toolApprovalConversationId: 'conv-parent',
+        messages: [userMessage],
+        model: { id: 'model-1' },
+        mcpManager: { callTool, allowToolForConversation },
+      } as unknown as AgentRuntimeRunInput,
+    })
+    const firstRuntime = runtimeInstances[0]
+    firstRuntime.emitSnapshot(
+      makeAssistantToolMessages({
+        userMessage,
+        responseStatus: ToolCallResponseStatus.PendingApproval,
+        toolName: 'yolo_local__fs_edit',
       }),
     )
-    // Two patches: PendingApproval -> Running, then Running -> Success.
-    expect(runtime.setToolCallResponse).toHaveBeenCalledTimes(2)
-    expect(runtime.setToolCallResponse).toHaveBeenNthCalledWith(1, toolCallId, {
-      status: ToolCallResponseStatus.Running,
-    })
-    expect(runtime.setToolCallResponse).toHaveBeenNthCalledWith(
-      2,
-      toolCallId,
-      expect.objectContaining({ status: ToolCallResponseStatus.Success }),
-    )
-    expect(resumeRun).toHaveBeenCalledTimes(1)
-  })
 
-  it('approveToolCall with allowForConversation scopes the allow to the parent conv', async () => {
-    const { toolCallId, mcpManager } = registerEntry()
-    const service = new AgentSessionService()
-
-    await service.approveToolCall({
-      conversationId: 'irrelevant',
-      toolCallId,
+    const approvePromise = service.approveToolCall({
+      conversationId: 'sub_task',
+      toolCallId: 'call-1',
       allowForConversation: true,
     })
 
-    expect(mcpManager.allowToolForConversation).toHaveBeenCalledWith(
+    await waitForRuntimeCount(2)
+    expect(allowToolForConversation).toHaveBeenCalledWith(
       'yolo_local__fs_edit',
       'conv-parent',
-      undefined,
-      [],
+      expect.anything(),
+      expect.anything(),
     )
+    expect(callTool).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'call-1', conversationId: 'conv-parent' }),
+    )
+
+    runtimeInstances[1].resolveRun()
+    expect(await approvePromise).toBe(true)
+    firstRuntime.resolveRun()
+    await runPromise
   })
 
-  it('rejectToolCall routes to the subagent runtime and resumes', () => {
-    const { toolCallId, runtime, mcpManager, resumeRun } = registerEntry()
+  it('rejects with the reason the caller gives', async () => {
     const service = new AgentSessionService()
+    const userMessage = makeUserMessage('u1', 'child task')
 
-    const ok = service.rejectToolCall({
-      conversationId: 'irrelevant',
-      toolCallId,
+    const runPromise = service.run({
+      conversationId: 'sub_reject',
+      loopConfig: { maxAutoIterations: 100 },
+      persistState: false,
+      input: {
+        runKind: { kind: 'subagent', systemPrompt: 'sub' },
+        conversationId: 'sub_reject',
+        messages: [userMessage],
+      } as unknown as AgentRuntimeRunInput,
     })
-
-    expect(ok).toBe(true)
-    expect(runtime.setToolCallResponse).toHaveBeenCalledWith(toolCallId, {
-      status: ToolCallResponseStatus.Rejected,
-      reason: 'The user rejected this tool call.',
-    })
-    expect(mcpManager.callTool).not.toHaveBeenCalled()
-    expect(resumeRun).toHaveBeenCalledTimes(1)
-  })
-
-  it('approveToolCall surfaces callTool errors as Error response', async () => {
-    const { toolCallId, runtime, mcpManager } = registerEntry()
-    mcpManager.callTool.mockRejectedValueOnce(new Error('boom'))
-    const service = new AgentSessionService()
-
-    await service.approveToolCall({
-      conversationId: 'irrelevant',
-      toolCallId,
-    })
-
-    const lastCall =
-      runtime.setToolCallResponse.mock.calls[
-        runtime.setToolCallResponse.mock.calls.length - 1
-      ]
-    expect(lastCall?.[1]).toEqual(
-      expect.objectContaining({
-        status: ToolCallResponseStatus.Error,
-        error: expect.stringContaining('boom'),
+    runtimeInstances[0].emitSnapshot(
+      makeAssistantToolMessages({
+        userMessage,
+        responseStatus: ToolCallResponseStatus.PendingApproval,
+        toolName: 'yolo_local__fs_edit',
       }),
     )
-  })
 
-  it('approveToolCall returns false when the runtime no longer hosts the call', async () => {
-    const { toolCallId, runtime } = registerEntry()
-    // Simulate a race: the call was already resolved before approve fired.
-    runtime.findToolCall.mockReturnValueOnce(null)
-    const service = new AgentSessionService()
-
-    const ok = await service.approveToolCall({
-      conversationId: 'irrelevant',
-      toolCallId,
+    expect(
+      service.rejectToolCall({
+        conversationId: 'sub_reject',
+        toolCallId: 'call-1',
+        reason: 'Tool approval timed out.',
+      }),
+    ).toBe(true)
+    const toolMessage = service
+      .getState('sub_reject')
+      .messages.find((message) => message.role === 'tool')
+    if (!toolMessage || toolMessage.role !== 'tool') {
+      throw new Error('expected a tool message')
+    }
+    expect(toolMessage.toolCalls[0].response).toEqual({
+      status: ToolCallResponseStatus.Rejected,
+      reason: 'Tool approval timed out.',
     })
 
-    expect(ok).toBe(false)
+    runtimeInstances[0].resolveRun()
+    await runPromise
   })
 })
 
@@ -2647,6 +2704,7 @@ describe('AgentSessionService streaming merge cost', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-merge-cost',
         messages: history,
       } as never,
@@ -2698,6 +2756,7 @@ describe('AgentSessionService streaming merge cost', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-merge-anchor',
         messages: [firstUserMessage],
       } as never,
@@ -2725,6 +2784,7 @@ describe('AgentSessionService streaming merge cost', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-merge-anchor',
         messages: [firstUserMessage, firstAnswer, secondUserMessage],
       } as never,
@@ -2762,6 +2822,7 @@ describe('AgentSessionService streaming merge cost', () => {
         maxAutoIterations: 100,
       },
       input: {
+        runKind: CHAT_RUN,
         conversationId: 'conversation-merge-compaction',
         messages: history,
       } as never,

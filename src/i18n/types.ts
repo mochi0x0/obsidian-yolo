@@ -1,4 +1,4 @@
-export type Language = 'en' | 'zh' | 'it'
+export type Language = 'en' | 'zh' | 'it' | 'ar'
 
 export type DeepPartial<T> = {
   [K in keyof T]?: NonNullable<T[K]> extends object
@@ -16,6 +16,7 @@ export type TranslationKeys = {
     openNewChatTab: string
     openNewChatSplit: string
     openNewChatWindow: string
+    openSparkle: string
     openChatHistory?: string
     exportCurrentConversationToVault?: string
     addSelectionToChat: string
@@ -68,94 +69,65 @@ export type TranslationKeys = {
   }
 
   sidebar?: {
-    tabs: {
-      chat: string
-      agent?: string
-      composer: string
-    }
     runtimeSelector: {
-      modeAccessibleLabel: string
-      chatLabel: string
-      cliLabel: string
-      chatDescription: string
-      cliDescription: string
-      accessibleLabel: string
-      menuLabel: string
       claudeCodeLabel: string
       claudeCodeShortLabel: string
       codexLabel: string
+      codexShortLabel: string
       hermesLabel: string
+      hermesShortLabel: string
       piLabel: string
+      piShortLabel: string
       ompLabel: string
-      variantToggleHint: string
+      ompShortLabel: string
       grokLabel: string
+      grokShortLabel: string
       codebuddyLabel: string
       codebuddyShortLabel: string
+      antigravityLabel: string
+      antigravityShortLabel: string
+      opencodeLabel: string
+      opencodeShortLabel: string
     }
     chatList?: {
-      searchPlaceholder?: string
       empty?: string
       noTaskConversations?: string
-      historySections?: string
-      myConversations?: string
       taskConversations?: string
       taskConversationSources?: string
       allSources?: string
       externalAgent?: string
-      current?: string
       pinConversation?: string
       unpinConversation?: string
       retryTitle?: string
       archived?: string
       hideArchived?: string
+      dropToPin?: string
       exportConversation?: string
       exportShort?: string
       moreActions?: string
       confirmDelete?: string
-      openHistory?: string
-      legend?: {
-        navigate?: string
-        open?: string
-        delete?: string
-        pin?: string
-        rename?: string
+      groups?: {
+        pinned?: string
+        conversations?: string
+        today?: string
+        yesterday?: string
+        week?: string
+        month?: string
+        older?: string
       }
+    }
+    chatSidebar?: {
+      title?: string
+      search?: string
+      closeSearch?: string
+      open?: string
+      close?: string
+      collapse?: string
+      expand?: string
     }
     chat?: {
       exportSuccess?: string
       exportError?: string
-    }
-    composer: {
-      title: string
-      subtitle: string
-      backToChat: string
-      modelSectionTitle: string
-      contextSectionTitle: string
-      ragToggle: string
-      ragToggleDesc: string
-      sections?: {
-        modelWithPrompt?: {
-          title: string
-        }
-        model?: {
-          title?: string
-          desc?: string
-        }
-        parameters?: {
-          title: string
-          desc: string
-        }
-        context?: {
-          title: string
-          desc: string
-        }
-      }
-      continuationPrompt?: string
-      maxContinuationChars?: string
-      referenceRulesPlaceholder?: string
-      knowledgeBaseTitle?: string
-      knowledgeBasePlaceholder?: string
-      knowledgeBaseHint?: string
     }
   }
 
@@ -185,6 +157,8 @@ export type TranslationKeys = {
       title: string
       defaultChatModel: string
       defaultChatModelDesc: string
+      autoTitle?: string
+      autoTitleDesc?: string
       chatTitleModel: string
       chatTitleModelDesc: string
       streamFallbackRecovery?: string
@@ -296,6 +270,8 @@ export type TranslationKeys = {
         bashEngine: { name: string; description: string; impact: string }
         embeddingEngine: { name: string; description: string; impact: string }
         claudeAgentSdk: { name: string; description: string; impact: string }
+        mathjaxEngine: { name: string; description: string; impact: string }
+        visualEngine: { name: string; description: string; impact: string }
         statuses: {
           missing: string
           downloading: string
@@ -312,6 +288,8 @@ export type TranslationKeys = {
       title: string
       chatFontScale?: string
       chatFontScaleDesc?: string
+      showResponseInfo?: string
+      showResponseInfoDesc?: string
     }
     assistants: {
       editAssistant?: string
@@ -533,6 +511,10 @@ export type TranslationKeys = {
       grokCliPathDesc?: string
       codebuddyCliPathName?: string
       codebuddyCliPathDesc?: string
+      antigravityCliPathName?: string
+      antigravityCliPathDesc?: string
+      opencodeCliPathName?: string
+      opencodeCliPathDesc?: string
       cliPathMissing?: string
       autoContextCompactionBlockTitle?: string
       autoContextCompaction?: string
@@ -1156,7 +1138,7 @@ export type TranslationKeys = {
       title: string
       desc: string
       warning: string
-      notSupportedOnMobile: string
+      desktopOnly: string
       mcpServers: string
       addServer: string
       serverName: string
@@ -1569,6 +1551,79 @@ export type TranslationKeys = {
 
   // Chat Interface
   chat: {
+    agentPicker?: {
+      search?: string
+      yoloGroup?: string
+      cliGroup?: string
+      pin?: string
+      unpin?: string
+      unpinShort?: string
+      pinLimit?: string
+      profileCount?: string
+      newChatWith?: string
+      newChatWithAgent?: string
+    }
+    projects?: {
+      section?: string
+      newTitle?: string
+      editTitle?: string
+      name?: string
+      namePlaceholder?: string
+      appearance?: string
+      workspace?: string
+      defaultAgent?: string
+      followCurrentAgent?: string
+      clearDefaultAgent?: string
+      instructions?: string
+      deleteTitle?: string
+      deleteMessage?: string
+      create?: string
+      noConversations?: string
+      moveToProject?: string
+      removeFromProject?: string
+      wholeVault?: string
+      memory?: string
+      running?: string
+      waiting?: string
+      showMore?: string
+      showLess?: string
+      excluded?: string
+      accessibleFiles?: string
+      editAppearance?: string
+      appearanceIcon?: string
+      appearanceColor?: string
+      customColor?: string
+      colors?: {
+        blue?: string
+        violet?: string
+        teal?: string
+        green?: string
+        amber?: string
+        terracotta?: string
+        rose?: string
+        slate?: string
+      }
+      noDefaultAgent?: string
+      instructionsExists?: string
+      instructionsEmpty?: string
+      instructionsCreateAt?: string
+      instructionsCreate?: string
+      instructionsNeedFolder?: string
+      open?: string
+      justNow?: string
+      conversationCount?: string
+      runningCount?: string
+      more?: string
+      conversations?: string
+      select?: string
+      selectedCount?: string
+      confirmDeleteSelected?: string
+      noConversationsHint?: string
+      openInObsidian?: string
+      memoryCount?: string
+      memoryEmpty?: string
+      viewMemory?: string
+    }
     ribbonMenu: {
       openInSidebar: string
       openInTab: string
@@ -1592,7 +1647,6 @@ export type TranslationKeys = {
       breakdownBarAriaLabel?: string
       usageBarAriaLabel?: string
       tokensSuffix?: string
-      localEstimateCaption?: string
       unknownMaxHint?: string
       error?: string
       bucket?: {
@@ -1627,7 +1681,6 @@ export type TranslationKeys = {
     newChat: string
     untitledConversation?: string
     paneTitle?: {
-      renameAriaLabel?: string
       editingAriaLabel?: string
     }
     /** ⋯ pane menu (view header, `ItemView.onPaneMenu`) — issue #567 Step 2. */
@@ -1642,6 +1695,14 @@ export type TranslationKeys = {
       title?: string
       itemAriaLabel?: string
       emptyMessage?: string
+    }
+    visual?: {
+      waiting?: string
+      incomplete?: string
+      loading?: string
+      failed?: string
+      frameTitle?: string
+      viewSource?: string
     }
     mermaidControls?: {
       open?: string
@@ -1705,6 +1766,7 @@ export type TranslationKeys = {
     regenerate: string
     reasoning: string
     reasonedFor?: string
+    autoRetrying?: string
     annotations: string
     vaultSources?: string
     assistantQuote?: {
@@ -1774,9 +1836,6 @@ export type TranslationKeys = {
       sessionFallbackDividerTitle?: string
       sessionFallbackDividerDescription?: string
       sessionFallbackUnknownProfile?: string
-    }
-    hermesProfileSelector?: {
-      accessibleLabel?: string
     }
     cliControls?: {
       defaultModel?: string
@@ -1851,7 +1910,6 @@ export type TranslationKeys = {
       empty?: string
       runActive?: string
       waitingApproval?: string
-      autoFailed?: string
     }
     todoPanel?: {
       summaryPlanning?: string
@@ -1938,6 +1996,7 @@ export type TranslationKeys = {
         content?: string
         mcp?: string
         stream?: string
+        timeout?: string
         network?: string
         proxy?: string
         server?: string
@@ -2009,6 +2068,8 @@ export type TranslationKeys = {
       allow?: string
       reject?: string
       abort?: string
+      awaitingReview?: string
+      goToReview?: string
       alwaysAllowThisTool?: string
       allowForThisChat?: string
       outsideVaultNotice?: string
@@ -2088,18 +2149,6 @@ export type TranslationKeys = {
       }
     }
     // conversation settings popover
-    conversationSettings?: {
-      openAria?: string
-      chatMemory?: string
-      maxContext?: string
-      sampling?: string
-      temperature?: string
-      topP?: string
-      streaming?: string
-      geminiTools?: string
-      webSearch?: string
-      urlContext?: string
-    }
     notification?: {
       approvalTitle?: string
       approvalBody?: string
@@ -2208,13 +2257,12 @@ export type TranslationKeys = {
     revertedChange?: string
     mergedBoth?: string
     undo?: string
+    openReviewFailed?: string
   }
 
   // Quick Ask
   quickAsk?: {
     selectAssistant?: string
-    noAssistant?: string
-    noAssistantDescription?: string
     navigationHint?: string
     inputPlaceholder?: string
     continuePlaceholder?: string
@@ -2240,9 +2288,9 @@ export type TranslationKeys = {
 
   // Sparkle sidebar page
   sparkle?: {
+    title?: string
     settings?: {
       open?: string
-      back?: string
     }
     similarNotes?: {
       title?: string
@@ -2455,7 +2503,7 @@ export type TranslationKeys = {
     downloadFailed: string
     installFailed: string
     viewOnGitHub: string
-    updateInCommunityPlugins: string
+    openInstallGuide: string
     manualInstallOnGitHub: string
     modulesFollowedCore: string
     updatesAvailable: string

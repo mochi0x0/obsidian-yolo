@@ -32,14 +32,28 @@ function matchesAny(path: string, rules: readonly string[]): boolean {
   return false
 }
 
+/**
+ * The include rules access checks apply: `include` plus the run's
+ * `grantedPaths`. An empty `include` already admits every path not excluded,
+ * so grants only widen a non-empty one. Kept apart from `include` itself,
+ * which also locates project instructions and describes the workspace in
+ * the prompt — neither should move because the user @-referenced a note.
+ */
+function effectiveIncludeRules(scope: RunWorkspaceScope): readonly string[] {
+  if (scope.include.length === 0 || !scope.grantedPaths?.length) {
+    return scope.include
+  }
+  return [...scope.include, ...scope.grantedPaths]
+}
+
 export function isPathAllowedByScope(
   path: string,
-  scope: AssistantWorkspaceScope | undefined,
+  scope: RunWorkspaceScope | undefined,
 ): boolean {
   if (!scope || !scope.enabled) return true
   if (matchesAny(path, scope.exclude)) return false
   if (scope.include.length === 0) return true
-  return matchesAny(path, scope.include)
+  return matchesAny(path, effectiveIncludeRules(scope))
 }
 
 export function isWorkspaceScopeActive(
@@ -62,11 +76,11 @@ export function isWorkspaceScopeActive(
  */
 export function isAncestorOfIncludeRule(
   path: string,
-  scope: AssistantWorkspaceScope,
+  scope: RunWorkspaceScope,
 ): boolean {
   if (scope.include.length === 0) return false
   const normalizedPath = normalize(path)
-  return scope.include.some((rule) => {
+  return effectiveIncludeRules(scope).some((rule) => {
     const normalizedRule = normalize(rule)
     return (
       normalizedRule === normalizedPath ||
@@ -89,7 +103,7 @@ export function isAncestorOfIncludeRule(
  */
 export function isVisibleForTraversal(
   path: string,
-  scope: AssistantWorkspaceScope | undefined,
+  scope: RunWorkspaceScope | undefined,
 ): boolean {
   if (!scope?.enabled) return true
   return (
@@ -128,7 +142,7 @@ export type PathVisibility = 'visible' | 'hidden' | 'out-of-scope'
 export function resolvePathVisibility(
   path: string,
   options: {
-    scope?: AssistantWorkspaceScope
+    scope?: RunWorkspaceScope
     settings?: YoloSettingsLike | null
     exemptPaths?: ReadonlySet<string>
   },
@@ -258,9 +272,26 @@ export function buildAllowedSkillPathSet(
 }
 
 /**
+ * The workspace scope a run enforces. Inside a project it is the project's
+ * scope, tagged with the project id so the scope gates can exempt that
+ * project's memory directory, the same way they exempt the run assistant's.
+ * Built per run and never persisted.
+ */
+export type RunWorkspaceScope = AssistantWorkspaceScope & {
+  projectId?: string
+  /**
+   * Vault files and folders the user @-referenced in the conversation. Scope
+   * is an autonomy boundary, not a confidentiality one: a path the user hands
+   * the agent counts as an extra include rule (a folder covers its subtree),
+   * for reads and writes alike. `exclude` still wins.
+   */
+  grantedPaths?: readonly string[]
+}
+
+/**
  * Every host-managed path a workspace-scoped run may still touch: the skills
- * it was granted, plus its own two memory directories (global + this
- * assistant's). Memory is host-managed data like skills are — an assistant
+ * it was granted, plus its own memory directories (global, this assistant's,
+ * and inside a project that project's). Memory is host-managed data like skills are — an assistant
  * whose `include` happens not to list `<baseDir>/memory` must still be able
  * to read and write its own memory through the generic file tools, which is
  * the only way to reach it since the dedicated memory tools were removed.
@@ -276,9 +307,12 @@ export function buildAllowedSkillPathSet(
 export function buildScopeExemptPathSet({
   allowedSkillPaths,
   settings,
+  workspaceScope,
 }: {
   allowedSkillPaths?: readonly string[]
   settings?: MemorySettingsLike | null
+  /** The scope being enforced; a project's scope also exempts its memory. */
+  workspaceScope?: RunWorkspaceScope | null
 }): Set<string> | undefined {
   const exemptPaths = new Set(
     (allowedSkillPaths ?? []).map(normalizeExemptPath),
@@ -291,8 +325,13 @@ export function buildScopeExemptPathSet({
   const memoryDirs = resolveMemoryDirPaths({
     settings: settings ?? undefined,
     assistantId: settings?.currentAssistantId,
+    projectId: workspaceScope?.projectId,
   })
-  for (const dir of [memoryDirs.global, memoryDirs.assistant]) {
+  for (const dir of [
+    memoryDirs.global,
+    memoryDirs.assistant,
+    memoryDirs.project,
+  ]) {
     if (dir) exemptPaths.add(`${normalizePath(dir)}/`)
   }
   return exemptPaths.size > 0 ? exemptPaths : undefined
@@ -322,7 +361,7 @@ export function isCoveredByScopeExemption(
 export function findPathOutsideScope(
   toolName: string,
   args: Record<string, unknown> | undefined,
-  scope: AssistantWorkspaceScope | undefined,
+  scope: RunWorkspaceScope | undefined,
   options?: { exemptPaths?: ReadonlySet<string> },
 ): string | null {
   if (!scope?.enabled) return null
@@ -438,7 +477,9 @@ function intersectRule(a: ScopeRule, b: ScopeRule): ScopeRule | null {
  * caller already narrowed the search to).
  *
  * - `include` (the returned `files`/`folders`) is `pathScope ∩
- *   workspace.include`: a prefix-set intersection where, for every rule pair
+ *   workspace.include`, where `workspace.include` carries the run's
+ *   `grantedPaths` as `isPathAllowedByScope` does (`effectiveIncludeRules`):
+ *   a prefix-set intersection where, for every rule pair
  *   drawn from each side, the deeper of two nesting roots is kept and
  *   unrelated (non-nesting) pairs contribute nothing (`intersectRule`). If
  *   only one side has rules, that side's rules pass through unchanged; if
@@ -482,13 +523,13 @@ export function buildRagScopeForWorkspace({
   exemptPaths,
 }: {
   pathScope?: RagPathScope
-  workspace?: AssistantWorkspaceScope
+  workspace?: RunWorkspaceScope
   settings?: YoloSettingsLike | null
   exemptPaths?: ReadonlySet<string>
 }): RagWorkspaceScopeResult {
   const workspaceEnabled = workspace?.enabled ?? false
   const workspaceIncludeRaw = workspaceEnabled
-    ? workspace!.include.map(normalize)
+    ? effectiveIncludeRules(workspace!).map(normalize)
     : []
   // A root rule ('' after normalizing '/') matches every path on its own
   // (see `matchesRule`), so its presence anywhere in `include` makes the

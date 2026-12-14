@@ -223,8 +223,11 @@ function longestFit(
  * it is, which is exactly what the card was going to show of it anyway. The
  * *start* cannot be so casual: begin inside a fenced block and its closing
  * fence reads as an opening one, so the rest of the card renders as code.
- * `blockStartAtOrBefore` therefore backs the start up to the nearest block
- * boundary, which is also the more honest place to begin reading.
+ * `outsideFence` therefore backs a start inside one up to its opening fence.
+ * Nothing else moves it: the window is kept as a line the card's preview
+ * starts a block at (canvas.ts's `commitReadingWindow`), which may be an
+ * item of a list or a paragraph straight after a heading, and the card is
+ * drawn from that line so it shows what the preview shows.
  */
 export function cardMarkdownWindow(
   markdown: string,
@@ -235,7 +238,7 @@ export function cardMarkdownWindow(
     Math.ceil(Math.max(bodyHeightWorldPx, 0) / CARD_CONTENT_MIN_LINE_WORLD_PX) +
     CARD_CONTENT_EXTRA_LINES
   const lines = markdown.split('\n')
-  const start = blockStartLine(lines, startLine)
+  const start = outsideFence(lines, startLine)
   let counted = 0
   let end = lines.length
   for (let i = start; i < lines.length; i += 1) {
@@ -252,24 +255,34 @@ export function cardMarkdownWindow(
   return lastBreak > 0 ? hardCut.slice(0, lastBreak) : hardCut
 }
 
+/** A line that opens an item of a list. */
+const LIST_ITEM = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/
+
+/** The marker a fenced block — code, or a `$$` formula — is opened and
+ * closed by, if `text` (trimmed) is one. */
+function fenceOf(text: string): string | null {
+  if (text.startsWith('```')) return '```'
+  if (text.startsWith('~~~')) return '~~~'
+  if (text.startsWith('$$')) return '$$'
+  return null
+}
+
 /**
- * The last line at or before `line` that a block starts on — the first
- * non-blank line after a blank one, ignoring anything inside a fenced code
- * block, where a blank line separates nothing.
+ * The last line at or before `line` that a top-level block starts on — a
+ * card's window can only begin at one and lay out as the card would from its
+ * top (../typeset/layout.ts's `blocks` are those).
  *
- * This is the quantum a reading window moves in, and every surface has to
- * agree on it. A clipped card can only begin flush at a block: it has no
- * scroll offset to hide the top of one with. So the position is snapped when
- * it is *recorded* (canvas.ts's `commitReadingWindow`) rather than when it is
- * rendered — snap at render and the scrollable preview, which does begin mid
- * block, would sit a block away from what the same card shows when it is not
- * selected. Applied again here anyway: `startLine` comes out of a file a
- * person can edit, and beginning inside a fence renders the rest of the card
- * as code.
+ * From the text alone, and on the safe side: a block starts at the first
+ * non-blank line after a blank one, except inside a fence (code or `$$`),
+ * where a blank line separates nothing, and inside a list, which a blank line
+ * does not end — the next item, or what is indented under one, is still the
+ * list. A list interrupting a paragraph without a blank line is taken as part
+ * of it. Where this backs up further than a block's start, the window begins
+ * a block earlier and its offset says how far below: only ever a block too
+ * far up, never inside one.
  *
  * Scanned from the top rather than backwards from `line`, because whether a
- * line is inside a fence is only knowable by counting the fences before it.
- * That is the same one pass over the lines the budget above already costs.
+ * line is inside a fence or a list is only knowable from what is before it.
  */
 export function blockStartLine(
   source: string | readonly string[],
@@ -280,9 +293,55 @@ export function blockStartLine(
   const target = Math.floor(line)
   let openFence: string | null = null
   let previousBlank = true
+  let inList = false
   let candidate = 0
   const last = Math.min(target, lines.length - 1)
   for (let i = 0; i <= last; i += 1) {
+    const raw = lines[i]
+    const text = raw.trim()
+    const fence = fenceOf(text)
+    if (openFence !== null) {
+      // Only the marker that opened this block can close it: a `~~~` inside a
+      // ``` block is content, not a fence. A `$$` opened and closed on one
+      // line opens nothing.
+      if (fence === openFence) openFence = null
+      previousBlank = false
+      continue
+    }
+    if (text === '') {
+      previousBlank = true
+      continue
+    }
+    const item = LIST_ITEM.test(raw)
+    const continues = inList && (item || /^\s/.test(raw))
+    if (previousBlank && !continues) {
+      candidate = i
+      inList = false
+    }
+    if (item) inList = true
+    if (
+      fence !== null &&
+      !(fence === '$$' && text.length > 2 && text.endsWith('$$'))
+    ) {
+      openFence = fence
+    }
+    previousBlank = false
+  }
+  return candidate
+}
+
+/**
+ * `line`, or the opening fence of the fenced block it is inside — a window
+ * that begins inside one renders its closing fence as an opening one, and
+ * the rest of the card as code. A `startLine` comes out of a file a person
+ * can edit, so it is checked where it is used.
+ */
+export function outsideFence(lines: readonly string[], line: number): number {
+  if (!(line > 0)) return 0
+  const target = Math.min(Math.floor(line), lines.length - 1)
+  let openFence: string | null = null
+  let openedAt = 0
+  for (let i = 0; i < target; i += 1) {
     const text = lines[i].trim()
     const fence = text.startsWith('```')
       ? '```'
@@ -290,21 +349,12 @@ export function blockStartLine(
         ? '~~~'
         : null
     if (openFence !== null) {
-      // Only the marker that opened this block can close it: a `~~~` inside a
-      // ``` block is content, not a fence.
+      // Only the marker that opened this block can close it.
       if (fence === openFence) openFence = null
-      previousBlank = false
-      continue
-    }
-    if (fence !== null) {
-      if (previousBlank) candidate = i
+    } else if (fence !== null) {
       openFence = fence
-      previousBlank = false
-      continue
+      openedAt = i
     }
-    const blank = text === ''
-    if (!blank && previousBlank) candidate = i
-    previousBlank = blank
   }
-  return candidate
+  return openFence === null ? target : openedAt
 }

@@ -1,6 +1,7 @@
 import { App, TFile, TFolder } from 'obsidian'
 
 import { AssistantWorkspaceScope } from '../types/assistant.types'
+import { expandPromptEmbeds } from '../utils/llm/expand-prompt-embeds'
 
 const PROJECT_INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md'] as const
 
@@ -134,7 +135,9 @@ function deriveFolderChains(
 }
 
 /**
- * Read and trim a single instruction file. Returns null when the file is
+ * Read a single instruction file, expanding its `![[Note]]` embeds so material
+ * kept in separate notes (a setting, a character sheet, an outline) can be
+ * pulled into every conversation from one line. Returns null when the file is
  * missing, unreadable, or empty after trimming.
  */
 async function readInstructionFile(
@@ -144,7 +147,8 @@ async function readInstructionFile(
   try {
     const file = app.vault.getAbstractFileByPath(filePath)
     if (!(file instanceof TFile)) return null
-    const content = (await app.vault.cachedRead(file)).trim()
+    const raw = await app.vault.cachedRead(file)
+    const content = (await expandPromptEmbeds(app, raw, filePath)).trim()
     return content.length === 0 ? null : content
   } catch {
     // Vault read errors are non-fatal — skip silently.
@@ -252,6 +256,20 @@ export async function getProjectInstructionsSection(
   const chains = deriveFolderChains(app, workspaceScope)
   const sections = await collectSections(app, chains)
   return renderSections(sections)
+}
+
+/**
+ * Where a project's own AGENTS.md belongs: in the workspace root of its first
+ * usable include entry. Null when the scope has no such folder (whole vault):
+ * a vault-root AGENTS.md would be the global baseline every project reads, not
+ * this project's instructions.
+ */
+export function resolveProjectInstructionTarget(
+  app: App,
+  workspaceScope: AssistantWorkspaceScope,
+): string | null {
+  const folder = deriveFolderChains(app, workspaceScope)[1]?.at(-1)
+  return folder ? `${folder.path}/${PROJECT_INSTRUCTION_FILES[0]}` : null
 }
 
 /**

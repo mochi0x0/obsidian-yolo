@@ -29,13 +29,13 @@ import type { ScreenPoint } from '../../domain/camera'
 import { type PdfLinkTarget, parsePdfLink } from '../../domain/excerpt'
 import type {
   BoardNode,
+  EdgeAnchor,
   FileNode,
   NodeId,
   TextNode,
 } from '../../domain/fileFormat'
 import { basenameWithoutExtension, fileNodeKind } from '../../domain/naming'
 import { addNode } from '../../domain/operations'
-import type { HighlightAnchor } from '../../domain/pdfAnnotations'
 import type { Rect } from '../../domain/placement'
 import { isMostlyInView } from '../../domain/virtualization'
 import type { AnnotationPrefs } from '../../host/annotationPrefs'
@@ -106,9 +106,10 @@ export type PdfIntegrationDeps = Readonly<{
     reader: PdfReader,
     selection: ReaderTextSelection | null,
   ) => void
-  /** A highlight was opened in a PDF card on the board, or let go (null):
-   * its passage stands for the connection points as a selection's does. */
-  onPassageHighlight: (nodeId: NodeId, anchor: HighlightAnchor | null) => void
+  /** An annotation — a highlight or a framed area — was opened in a PDF card
+   * on the board, or let go (null): what it marks stands for the connection
+   * points as a selection's passage does. */
+  onPassageHighlight: (nodeId: NodeId, anchor: EdgeAnchor | null) => void
   /** Whether a node is one of a passage's connection points: a press there
    * pulls an edge from the open highlight, and must not close it first. */
   isPassagePoint: (target: Node | null) => boolean
@@ -123,7 +124,7 @@ export class PdfIntegration {
   private readerPanel: ReaderPanel | null = null
   /** The card the panel is reading, whenever the panel is open. */
   private readerPanelNodeId: NodeId | null = null
-  /** Mod+F, bound only while there is a reader to search (see
+  /** Escape, bound only while there is a reader (see
    * `syncReaderKeymap`). */
   private readerKeymapDisposer: (() => void) | null = null
   /** The PDF annotation toolbar and comment editor, over the whole view
@@ -648,21 +649,17 @@ export class PdfIntegration {
   }
 
   /**
-   * Binds Mod+F while there is a reader to search — the panel, or a focused
-   * PDF card — and only then. A binding on the view's scope that declines
-   * still ends the key's journey there (Obsidian's `Scope.handleKey` returns
-   * on the first binding for a key), so one left armed all the time would
-   * swallow the user's own Mod+F hotkey on every board.
+   * Binds Escape to the layered chain while there is a reader — the panel,
+   * or a focused PDF card — and only then. Mod+F is the board's own binding
+   * (keymapController.ts), which asks `openReaderSearch` first: a binding on
+   * the view's scope that declines still ends the key's journey there
+   * (Obsidian's `Scope.handleKey` returns on the first binding for a key), so
+   * two for one key would leave the later one never asked.
    */
   syncReaderKeymap(): void {
     const wanted = this.readerPanel !== null || this.focusedPdfNodeId() !== null
     if (wanted && !this.readerKeymapDisposer) {
       this.readerKeymapDisposer = this.deps.core.context.registerKeymap([
-        {
-          modifiers: ['Mod'],
-          key: 'F',
-          handler: () => this.openReaderSearch(),
-        },
         { modifiers: [], key: 'Escape', handler: () => this.deps.runEscape() },
       ])
     } else if (!wanted && this.readerKeymapDisposer) {
@@ -672,11 +669,12 @@ export class PdfIntegration {
   }
 
   /**
-   * Mod+F: searches the reader being read. That is the panel when focus is
-   * in it (a press anywhere in the panel gives it focus) or when no PDF card
-   * is focused; otherwise the focused card's reader.
+   * Mod+F: searches the reader being read, if there is one — false when there
+   * is none, and the board's own find opens instead. That is the panel when
+   * focus is in it (a press anywhere in the panel gives it focus) or when no
+   * PDF card is focused; otherwise the focused card's reader.
    */
-  private openReaderSearch(): boolean {
+  openReaderSearch(): boolean {
     const { core } = this.deps
     const active = core.context.getDocument().activeElement
     const panel = this.readerPanel

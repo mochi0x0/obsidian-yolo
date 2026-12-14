@@ -14,7 +14,6 @@ import {
 import { useApp } from '../../contexts/app-context'
 import { useLanguage } from '../../contexts/language-context'
 import { useSettings } from '../../contexts/settings-context'
-import type { AgentConversationRunSummary } from '../../core/agent/service'
 import { resolveToolSetLabel } from '../../core/agent/tool-catalog'
 import { isCliToolCallCapability } from '../../core/cli-runtime/tool-call'
 import { InvalidToolNameException } from '../../core/mcp/exception'
@@ -46,6 +45,8 @@ import {
   collectGroupEditSummary,
   countFileChangeStats,
 } from '../../utils/chat/editSummary'
+import type { TimelineTurn } from '../../utils/chat/timelineTurns'
+import DotLoader from '../common/DotLoader'
 
 import AssistantEditSummary, { renderDeltaPair } from './AssistantEditSummary'
 import AssistantErrorCard from './AssistantErrorCard'
@@ -60,6 +61,10 @@ import { isReasoningActivityActive } from './reasoningActivity'
 import { buildSynthToolMessageFromResult } from './tool-cards/externalAgentResultAdapter'
 import { buildHostedWebSearchToolMessage } from './tool-cards/hostedWebSearchAdapter'
 import ToolMessage from './ToolMessage'
+import {
+  isFsEditAwaitingReview,
+  useActiveDiffReview,
+} from './useActiveDiffReview'
 
 // user message 之后的首条 thinking 用多行预览面板；工具轮之间的保持单行。
 const LEAD_REASONING_PREVIEW_LINES = 5
@@ -148,12 +153,18 @@ const isBranchCompleted = (messages: AssistantToolMessageGroup): boolean => {
   return getBranchTabState(messages) === 'completed'
 }
 
+/**
+ * A branch of a multi-model turn reports its own run on its messages. Past
+ * that, the group stands where its turn stands — a fact the surface computes
+ * once for the whole timeline. Surfaces without turns (Quick Ask, a subagent's
+ * transcript) only have the group's own reply state to go by.
+ */
 const getMessageGroupRunState = ({
   messages,
-  conversationRunSummary,
+  turn,
 }: {
   messages: AssistantToolMessageGroup
-  conversationRunSummary?: AgentConversationRunSummary
+  turn?: TimelineTurn
 }): 'streaming' | 'waiting-approval' | 'completed' | 'aborted' | 'error' => {
   const latestMessage = messages.at(-1)
   const latestMetadata =
@@ -178,23 +189,8 @@ const getMessageGroupRunState = ({
       return 'error'
   }
 
-  if (conversationRunSummary?.isWaitingApproval) {
-    return 'waiting-approval'
-  }
-
-  if (conversationRunSummary?.isActive) {
-    return 'streaming'
-  }
-
-  switch (conversationRunSummary?.status) {
-    case 'running':
-      return 'streaming'
-    case 'completed':
-      return 'completed'
-    case 'aborted':
-      return 'aborted'
-    case 'error':
-      return 'error'
+  if (turn) {
+    return turn.runState === 'settled' ? 'completed' : turn.runState
   }
 
   const assistantMessage = messages.find(
@@ -492,9 +488,11 @@ type ToolRunSegment = {
   editSummary: GroupEditSummary | null
   requiresUserAction: boolean
   /**
-   * 本段此刻还有事情没做完：有请求还没建出工具消息、有调用还没落定，或者成员
-   * 助手消息仍在流式生成。折叠行不会因此多出或少掉任何一个字——它只用来给整
-   * 行文字挂上光流动画，所以这个状态的开关是零布局代价的。
+   * 本段此刻还有事情没做完：有请求还没建出工具消息、有调用还没落定、成员
+   * 助手消息仍在流式生成，或者运行还没结束而本段是这组里的最后一样东西——
+   * 后一条覆盖工具刚落定、下一条消息还没出现的空档，此时成员全已落定，只看
+   * 成员会把仍在工作的段误判成已结束。为真时摘要文字后面挂一组跳动点，与
+   * 「思考中」同一个加载器。
    */
   isActive: boolean
 }
@@ -662,9 +660,13 @@ const buildToolRunSummaryDisplay = (
 
 export type AssistantToolMessageGroupItemProps = {
   messages: AssistantToolMessageGroup
-  inlineInfoMessages?: AssistantToolMessageGroup
   conversationId: string
-  conversationRunSummary?: AgentConversationRunSummary
+  /**
+   * The turn this group belongs to. Its footer — usage, edit summary,
+   * actions — shows only on the turn's last slice once the turn has settled,
+   * and counts the whole turn. Absent on surfaces without turns.
+   */
+  turn?: TimelineTurn
   activeBranchKey?: string | null
   sourceUserMessageId?: string | null
   suppressFooter?: boolean
@@ -737,9 +739,8 @@ export type AssistantToolMessageGroupItemProps = {
 
 function AssistantToolMessageGroupItem({
   messages,
-  inlineInfoMessages,
   conversationId,
-  conversationRunSummary,
+  turn,
   activeBranchKey: controlledActiveBranchKey,
   sourceUserMessageId,
   suppressFooter = false,
@@ -901,11 +902,11 @@ function AssistantToolMessageGroupItem({
         messages)
     return selectedMessages
   }, [branchGroups, hasMultipleBranches, messages, resolvedActiveBranchKey])
-  // The footer's usage may span several groups (a background-task bridge), but
-  // within this group it must count only the branch on display: each branch is
-  // its own conversation with its own context.
-  const footerUsageMessages = useMemo(() => {
-    const source = inlineInfoMessages ?? displayedMessages
+  // The footer counts the whole turn (usage, edit summary), but only the
+  // branch on display: each branch is its own conversation with its own
+  // context and its own edits.
+  const turnDisplayedMessages = useMemo(() => {
+    const source = turn?.messages ?? displayedMessages
     if (!hasMultipleBranches) {
       return source
     }
@@ -914,7 +915,7 @@ function AssistantToolMessageGroupItem({
       const branchId = message.metadata?.branchId
       return !branchId || branchId === displayedBranchId
     })
-  }, [displayedMessages, hasMultipleBranches, inlineInfoMessages])
+  }, [displayedMessages, hasMultipleBranches, turn?.messages])
   const effectiveConversationId = useMemo(() => {
     if (!hasMultipleBranches) {
       return conversationId
@@ -953,8 +954,9 @@ function AssistantToolMessageGroupItem({
   )
   const groupRunState = getMessageGroupRunState({
     messages: displayedMessages,
-    conversationRunSummary,
+    turn,
   })
+  const isTurnEnd = turn?.isEnd ?? true
   const isRunActive =
     groupRunState === 'streaming' || groupRunState === 'waiting-approval'
 
@@ -978,7 +980,8 @@ function AssistantToolMessageGroupItem({
   // turn opens with) — gets a stable summary as soon as it is observed.
   // Details stay collapsed by default; only a run requiring user action
   // expands automatically so approval and answer controls remain immediately
-  // available.
+  // available — an `fs_edit` waiting on its editor review included.
+  const { activeReview } = useActiveDiffReview()
   const toolRunSegments = useMemo(() => {
     const segments: ToolRunSegment[] = []
     let firstMemberIndex = -1
@@ -1042,14 +1045,21 @@ function AssistantToolMessageGroupItem({
                 call.response.status ===
                   ToolCallResponseStatus.PendingApproval ||
                 call.response.status ===
-                  ToolCallResponseStatus.AwaitingUserInput,
+                  ToolCallResponseStatus.AwaitingUserInput ||
+                isFsEditAwaitingReview({
+                  request: call.request,
+                  response: call.response,
+                  conversationId: effectiveConversationId,
+                  activeReview,
+                }),
             ),
             isActive:
               pendingRequestCount > 0 ||
               hasStreamingMember ||
               toolCalls.some(
                 (call) => !isSettledToolCallStatus(call.response.status),
-              ),
+              ) ||
+              (boundaryIndex === null && groupRunState === 'streaming'),
           })
         }
       }
@@ -1092,7 +1102,14 @@ function AssistantToolMessageGroupItem({
     close(null)
 
     return segments
-  }, [displayedMessages, messageRenderPlans, discoveredCatalogs])
+  }, [
+    displayedMessages,
+    messageRenderPlans,
+    discoveredCatalogs,
+    effectiveConversationId,
+    activeReview,
+    groupRunState,
+  ])
 
   const toolRunSegmentByIndex = useMemo(() => {
     const byIndex = new Map<number, ToolRunSegment>()
@@ -1180,8 +1197,8 @@ function AssistantToolMessageGroupItem({
       !message.toolCallRequests?.length,
   )
   const baseGroupEditSummary = useMemo(
-    () => collectGroupEditSummary(displayedMessages),
-    [displayedMessages],
+    () => collectGroupEditSummary(turnDisplayedMessages),
+    [turnDisplayedMessages],
   )
 
   // Stable key identifying the set of files × rounds that need snapshot reads.
@@ -1450,6 +1467,7 @@ function AssistantToolMessageGroupItem({
                           isGenerating={
                             message.metadata?.generationState === 'streaming'
                           }
+                          autoRetry={message.metadata?.autoRetry}
                           hasAnswerContent={message.content.trim().length > 0}
                           generationState={reasoningGenerationState}
                           reasoningDurationMs={
@@ -1591,6 +1609,12 @@ function AssistantToolMessageGroupItem({
                       </Fragment>
                     ))}
                   </span>
+                  {toolRunSegment.isActive && (
+                    <DotLoader
+                      variant="dots"
+                      className="yolo-assistant-message-metadata-loader"
+                    />
+                  )}
                   {summaryDisplay.stats && (
                     <span className="yolo-tool-run-summary__stats">
                       {renderDeltaPair(...summaryDisplay.stats)}
@@ -1608,6 +1632,7 @@ function AssistantToolMessageGroupItem({
         )}
       </div>
       {groupEditSummary &&
+        isTurnEnd &&
         !suppressFooter &&
         !hasPendingAssistantShell &&
         !isRunActive && (
@@ -1636,13 +1661,11 @@ function AssistantToolMessageGroupItem({
           />
         )}
       {displayedMessages.length > 0 &&
+        isTurnEnd &&
         !hasPendingAssistantShell &&
         !isRunActive &&
         !suppressFooter && (
           <div className="yolo-assistant-message-footer">
-            {showInlineInfo && (
-              <LLMResponseInlineInfo messages={footerUsageMessages} />
-            )}
             <AssistantToolMessageGroupActions
               messages={displayedMessages}
               showRetry={showRetryAction}
@@ -1684,6 +1707,9 @@ function AssistantToolMessageGroupItem({
               isEditing={isEditingGroup}
               isDisabled={isRunActive}
             />
+            {showInlineInfo && (
+              <LLMResponseInlineInfo messages={turnDisplayedMessages} />
+            )}
           </div>
         )}
     </div>

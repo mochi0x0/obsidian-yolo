@@ -62,6 +62,8 @@ type ObsidianMarkdownPreviewRenderer = {
    * document are sections too, without positions.
    */
   sections: ObsidianPreviewSection[]
+  /** The scroll container: the preview element the caller styles. */
+  previewEl: HTMLElement
   frontmatter: unknown
   text: string
   parseSync(): void
@@ -123,7 +125,9 @@ export type ObsidianMarkdownContentViewOptions = {
 export type ObsidianMarkdownContentViewHandle = {
   setValue(text: string): void
   getScrollLine(): number
+  getReadingPosition(): Readonly<{ line: number; offset: number }>
   scrollToLine(line: number, onSettled?: () => void): void
+  scrollTo(line: number, offset: number, onSettled?: () => void): void
   destroy(): void
 }
 
@@ -192,6 +196,55 @@ export function assertMarkdownRendererInstance(
       'the preview renderer keeps no sections',
     )
   }
+  // Not `instanceof HTMLElement`: a popout's elements are another window's.
+  if (typeof renderer.previewEl?.getBoundingClientRect !== 'function') {
+    throw new ObsidianMarkdownContentViewUnavailableError(
+      'the preview renderer has no preview element',
+    )
+  }
+}
+
+/**
+ * The top-level blocks a preview has mounted, in source order: the first line
+ * of each, with the element that shows it. Only blocks mounted now: the top
+ * edge is always in one.
+ *
+ * Obsidian's own `applyScroll` knows a block only as a height and a count of
+ * lines, and places a line inside one in proportion; a block's start, and a
+ * distance below it, are where its element is.
+ */
+function blockAnchors(
+  renderer: ObsidianMarkdownPreviewRenderer,
+): { line: number; el: HTMLElement }[] {
+  const anchors: { line: number; el: HTMLElement }[] = []
+  for (const section of renderer.sections) {
+    if (!section.start || !section.el.isConnected) continue
+    anchors.push({ line: section.start.line, el: section.el })
+  }
+  return anchors
+}
+
+/** Where an element's top is in the preview's scrolled content, in the
+ * preview's own pixels — not the screen's, which a scaled ancestor (a
+ * zoomed board) makes another size. */
+function contentTop(previewEl: HTMLElement, el: HTMLElement): number {
+  const box = previewEl.getBoundingClientRect()
+  const scale =
+    previewEl.offsetHeight > 0 ? box.height / previewEl.offsetHeight : 1
+  return (
+    (el.getBoundingClientRect().top - box.top) / (scale || 1) +
+    previewEl.scrollTop
+  )
+}
+
+/** The scroll position that puts an element's top at the preview's top
+ * edge: where its content starts, inside its padding. */
+function scrollTopFor(previewEl: HTMLElement, el: HTMLElement): number {
+  const padding =
+    parseFloat(
+      getNodeWindow(previewEl).getComputedStyle(previewEl).paddingTop,
+    ) || 0
+  return Math.max(0, contentTop(previewEl, el) - padding)
 }
 
 /**
@@ -371,12 +424,57 @@ export function createObsidianMarkdownContentView(
       instance.renderer.set(text)
     },
     getScrollLine: () => (destroyed ? 0 : instance.renderer.getScroll()),
+    getReadingPosition: () => {
+      if (destroyed) return { line: 0, offset: 0 }
+      const { previewEl } = renderer
+      const scrolled = previewEl.scrollTop
+      // At the very top, the document's start, whatever block it is.
+      if (scrolled <= 0) return { line: 0, offset: 0 }
+      let at = { line: 0, top: 0 }
+      for (const anchor of blockAnchors(renderer)) {
+        // The last one starting at or above the top edge (a pixel's grace,
+        // for the rounding of where it was put).
+        const top = scrollTopFor(previewEl, anchor.el)
+        if (top > scrolled + 1) break
+        at = { line: anchor.line, top }
+      }
+      return { line: at.line, offset: Math.max(0, scrolled - at.top) }
+    },
     scrollToLine: (line: number, onSettled?: () => void) => {
       if (destroyed) return
       instance.renderer.applyScrollDelayed(line, undefined, () => {
         // A view destroyed while the render it was waiting on was still in
         // flight is not a view that arrived anywhere.
-        if (!destroyed) onSettled?.()
+        if (destroyed) return
+        // Obsidian has put the line's block in view, the line within it by
+        // proportion; a line that starts a block or an item is then put
+        // exactly where it starts.
+        const anchor = blockAnchors(renderer).find((a) => a.line === line)
+        if (anchor) {
+          renderer.previewEl.scrollTop = scrollTopFor(
+            renderer.previewEl,
+            anchor.el,
+          )
+        }
+        onSettled?.()
+      })
+    },
+    scrollTo: (line: number, offset: number, onSettled?: () => void) => {
+      if (destroyed) return
+      instance.renderer.applyScrollDelayed(line, undefined, () => {
+        if (destroyed) return
+        // Obsidian has put the block in view; its start, and as far below
+        // it, are then put at the top edge exactly.
+        let anchor: { line: number; el: HTMLElement } | null = null
+        for (const candidate of blockAnchors(renderer)) {
+          if (candidate.line > line) break
+          anchor = candidate
+        }
+        if (anchor) {
+          renderer.previewEl.scrollTop =
+            scrollTopFor(renderer.previewEl, anchor.el) + Math.max(0, offset)
+        }
+        onSettled?.()
       })
     },
     destroy: () => {

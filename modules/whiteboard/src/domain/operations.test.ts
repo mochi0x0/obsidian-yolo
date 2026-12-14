@@ -9,6 +9,7 @@ import {
   type NodePatch,
   addEdge,
   addNode,
+  boardWithPageMemory,
   boardWithPageWindow,
   boardWithReadingWindow,
   moveNodes,
@@ -416,11 +417,69 @@ describe('boardWithPageWindow', () => {
   })
 })
 
-describe('boardWithReadingWindow', () => {
-  it('records where a card is being read, to two decimals', () => {
+describe('boardWithPageMemory', () => {
+  const htmlCard = (extra: Record<string, unknown> = {}): BoardNode => ({
+    id: 'h',
+    type: 'file',
+    x: 0,
+    y: 0,
+    w: 100,
+    h: 100,
+    file: 'pages/demo.html',
+    ...extra,
+    extra: {},
+  })
+
+  it('records the scroll to four decimals and the storage as given', () => {
+    const next = boardWithPageMemory(boardWith([htmlCard()]), 'h', {
+      scroll: 0.123456,
+      storage: { count: '3' },
+    })
+    expect(next.nodes[0]).toMatchObject({
+      startScroll: 0.1235,
+      storage: { count: '3' },
+    })
+  })
+
+  it('drops both fields for a page at its top with nothing stored', () => {
+    const next = boardWithPageMemory(
+      boardWith([htmlCard({ startScroll: 0.5, storage: { a: '1' } })]),
+      'h',
+      { scroll: 0, storage: {} },
+    )
+    expect('startScroll' in next.nodes[0]).toBe(false)
+    expect('storage' in next.nodes[0]).toBe(false)
+  })
+
+  it('returns the same board when nothing changed', () => {
+    const board = boardWith([
+      htmlCard({ startScroll: 0.25, storage: { a: '1', b: '2' } }),
+    ])
+    expect(
+      boardWithPageMemory(board, 'h', {
+        scroll: 0.25001,
+        storage: { b: '2', a: '1' },
+      }),
+    ).toBe(board)
+  })
+
+  it('ignores a node that is not a file card, or one that is gone', () => {
     const board = boardWith([textCard('a')])
-    const next = boardWithReadingWindow(board, 'a', 119.8675595238)
-    expect((next.nodes[0] as TextNode).startLine).toBe(119.87)
+    const memory = { scroll: 0.5, storage: {} }
+    expect(boardWithPageMemory(board, 'a', memory)).toBe(board)
+    expect(boardWithPageMemory(board, 'missing', memory)).toBe(board)
+  })
+})
+
+describe('boardWithReadingWindow', () => {
+  it('records the block a card is read at and how far down it, to two decimals', () => {
+    const board = boardWith([textCard('a')])
+    const next = boardWithReadingWindow(board, 'a', 119, 48.123456)
+    expect((next.nodes[0] as TextNode).startLine).toBe(119)
+    expect((next.nodes[0] as TextNode).startOffset).toBe(48.12)
+    // Back at the block's own top: no offset kept.
+    const top = boardWithReadingWindow(next, 'a', 119)
+    expect('startOffset' in top.nodes[0]).toBe(false)
   })
 
   it('drops the field for a card back at the top', () => {
@@ -430,8 +489,8 @@ describe('boardWithReadingWindow', () => {
   })
 
   it('returns the same board when nothing moved, so nothing re-renders', () => {
-    const board = boardWith([textCard('a', { startLine: 12.5 })])
-    expect(boardWithReadingWindow(board, 'a', 12.5)).toBe(board)
+    const board = boardWith([textCard('a', { startLine: 12, startOffset: 30 })])
+    expect(boardWithReadingWindow(board, 'a', 12, 30)).toBe(board)
     expect(boardWithReadingWindow(boardWith([textCard('b')]), 'b', 0)).toEqual(
       boardWith([textCard('b')]),
     )
@@ -445,10 +504,32 @@ describe('boardWithReadingWindow', () => {
       y: 0,
       w: 1,
       h: 1,
+      members: [],
       extra: {},
     }
     const board = boardWith([group])
     expect(boardWithReadingWindow(board, 'g', 20)).toBe(board)
     expect(boardWithReadingWindow(board, 'missing', 20)).toBe(board)
+  })
+})
+
+describe('removeNode — groups', () => {
+  it('hands what a deleted group held to the group that held it', () => {
+    const group = (id: string, members: string[]): BoardNode => ({
+      id,
+      type: 'group',
+      x: 0,
+      y: 0,
+      w: 10,
+      h: 10,
+      members,
+      extra: {},
+    })
+    const board: Board = {
+      ...emptyBoard(),
+      nodes: [group('outer', ['x', 'inner', 'y']), group('inner', ['a', 'b'])],
+    }
+    const next = removeNode(board, 'inner')
+    expect(next.nodes).toEqual([group('outer', ['x', 'a', 'b', 'y'])])
   })
 })

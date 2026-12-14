@@ -34,6 +34,7 @@ import type {
   Edge,
   EdgeId,
   FileNode,
+  GroupStash,
   NodeId,
 } from './fileFormat'
 import { NODE_PATH_SEPARATOR } from './fileFormat'
@@ -416,7 +417,7 @@ export function moveToBoard(
     if (name) {
       const fromScale = portalOf(node.id, portals)?.scale ?? 1
       const ratio = toScale / fromScale
-      moved.push(
+      const placed: BoardNode =
         ratio === 1
           ? { ...node, id: name }
           : {
@@ -426,8 +427,32 @@ export function moveToBoard(
               y: at.y + (node.y - at.y) * ratio,
               w: tidy(node.w / fromScale) * toScale,
               h: tidy(node.h / fromScale) * toScale,
-            },
-      )
+            }
+      // A group goes with the members that go with it, by their new names;
+      // the ones left behind are no longer on its board. Its hand-set range
+      // grows or shrinks with it.
+      if (placed.type === 'group') {
+        const bounds = placed.bounds
+        moved.push({
+          ...placed,
+          members: placed.members.flatMap((id) => {
+            const now = renamed.get(id)
+            return now === undefined ? [] : [now]
+          }),
+          ...(bounds && ratio !== 1
+            ? {
+                bounds: {
+                  x: at.x + (bounds.x - at.x) * ratio,
+                  y: at.y + (bounds.y - at.y) * ratio,
+                  w: bounds.w * ratio,
+                  h: bounds.h * ratio,
+                },
+              }
+            : {}),
+        })
+        continue
+      }
+      moved.push(placed)
       continue
     }
     nodes.push(node)
@@ -574,7 +599,41 @@ function project(
   const made: BoardNode =
     moved.type === 'pdf-page'
       ? { ...moved, parent: `${prefix}${moved.parent}` }
-      : moved
+      : moved.type === 'group'
+        ? {
+            ...moved,
+            members: moved.members.map((id) => `${prefix}${id}`),
+            ...(moved.bounds
+              ? {
+                  bounds: {
+                    x: moved.bounds.x * scale + dx,
+                    y: moved.bounds.y * scale + dy,
+                    w: moved.bounds.w * scale,
+                    h: moved.bounds.h * scale,
+                  },
+                }
+              : {}),
+            // What a collapsed group put away is seen from where it is.
+            ...(moved.stash
+              ? {
+                  stash: {
+                    frame: {
+                      x: moved.stash.frame.x * scale + dx,
+                      y: moved.stash.frame.y * scale + dy,
+                      w: moved.stash.frame.w * scale,
+                      h: moved.stash.frame.h * scale,
+                    },
+                    nodes: moved.stash.nodes.map((inner) =>
+                      project(inner, prefix, dx, dy, scale),
+                    ),
+                    edges: moved.stash.edges.map((edge) =>
+                      projectEdge(edge, prefix),
+                    ),
+                  },
+                }
+              : {}),
+          }
+        : moved
   projectedFrom.set(made, node)
   return remember(node, key, made)
 }
@@ -587,6 +646,12 @@ function projectEdge(edge: Edge, prefix: string): Edge {
     id: `${prefix}${edge.id}`,
     fromNode: `${prefix}${edge.fromNode}`,
     toNode: `${prefix}${edge.toNode}`,
+    ...(edge.fromMember === undefined
+      ? {}
+      : { fromMember: `${prefix}${edge.fromMember}` }),
+    ...(edge.toMember === undefined
+      ? {}
+      : { toMember: `${prefix}${edge.toMember}` }),
   })
 }
 
@@ -955,9 +1020,87 @@ function unproject(
     w: back(node.w, 0, source?.w),
     h: back(node.h, 0, source?.h),
   }
-  return moved.type === 'pdf-page' && moved.parent.startsWith(`${portalId}/`)
-    ? { ...moved, parent: strip(moved.parent) }
-    : moved
+  if (moved.type === 'pdf-page' && moved.parent.startsWith(`${portalId}/`)) {
+    return { ...moved, parent: strip(moved.parent) }
+  }
+  if (moved.type !== 'group') return moved
+  // What did not change is what the file has, so the node is the file's
+  // unless it really was changed.
+  const was = source?.type === 'group' ? source : null
+  const members = moved.members.map(strip)
+  const bounds = moved.bounds
+    ? {
+        x: back(moved.bounds.x, dx, was?.bounds?.x),
+        y: back(moved.bounds.y, dy, was?.bounds?.y),
+        w: back(moved.bounds.w, 0, was?.bounds?.w),
+        h: back(moved.bounds.h, 0, was?.bounds?.h),
+      }
+    : undefined
+  const stash = moved.stash
+    ? unprojectStash(moved.stash, portalId, dx, dy, scale, was?.stash)
+    : undefined
+  return {
+    ...moved,
+    ...(stash ? { stash } : {}),
+    members:
+      was &&
+      was.members.length === members.length &&
+      was.members.every((id, i) => id === members[i])
+        ? was.members
+        : members,
+    ...(bounds
+      ? {
+          bounds:
+            was?.bounds &&
+            was.bounds.x === bounds.x &&
+            was.bounds.y === bounds.y &&
+            was.bounds.w === bounds.w &&
+            was.bounds.h === bounds.h
+              ? was.bounds
+              : bounds,
+        }
+      : {}),
+  }
+}
+
+/** What a collapsed group behind a portal put away, in its file's terms —
+ * the file's own stash when nothing in it changed. */
+function unprojectStash(
+  stash: GroupStash,
+  portalId: NodeId,
+  dx: number,
+  dy: number,
+  scale: number,
+  was: GroupStash | undefined,
+): GroupStash {
+  const prefix = `${portalId}${NODE_PATH_SEPARATOR}`
+  const nodes = stash.nodes.map((node) => {
+    const known = projectedFrom.get(node)
+    if (known) return known
+    const id = node.id.slice(prefix.length)
+    const source = was?.nodes.find((inner) => inner.id === id) ?? null
+    return unproject(node, portalId, dx, dy, scale, source)
+  })
+  const edges = stash.edges.map((edge) => unprojectEdge(edge, prefix))
+  const back = (value: number, offset: number) =>
+    scale === 1 ? value - offset : tidy((value - offset) / scale)
+  const frame = {
+    x: back(stash.frame.x, dx),
+    y: back(stash.frame.y, dy),
+    w: back(stash.frame.w, 0),
+    h: back(stash.frame.h, 0),
+  }
+  if (
+    was &&
+    shallowEqual(was.frame, frame) &&
+    was.nodes.length === nodes.length &&
+    was.nodes.every((node, index) => node === nodes[index]) &&
+    was.edges.length === edges.length &&
+    was.edges.every((edge, index) => sameEdge(edge, edges[index]))
+  ) {
+    return was
+  }
+  return { frame, nodes, edges }
 }
 
 function unprojectEdge(edge: Edge, prefix: string): Edge {
@@ -968,6 +1111,10 @@ function unprojectEdge(edge: Edge, prefix: string): Edge {
     id: strip(edge.id),
     fromNode: strip(edge.fromNode),
     toNode: strip(edge.toNode),
+    ...(edge.fromMember === undefined
+      ? {}
+      : { fromMember: strip(edge.fromMember) }),
+    ...(edge.toMember === undefined ? {} : { toMember: strip(edge.toMember) }),
   }
 }
 

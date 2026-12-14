@@ -24,11 +24,20 @@
 // do the cards in every other tier, and so do the snap guides, the resize
 // handles and an in-flight connection's curve.
 //
+// One of three hands that draw the board — this canvas, the GPU scene
+// (../gpu/) and the DOM — and a card, a frame or a title is often drawn by
+// two of them at once, or by one and then another. So nothing about how one
+// looks or moves is decided here: sizes, corners and titles come from
+// ../constants.ts, where a thing in motion is from ./motions.ts (one clock for
+// all three), and how a fold carries it from ../foldMotion.ts. What one hand
+// says on its own, the others will not say the same — see
+// modules/whiteboard/AGENTS.md.
+//
 // `WhiteboardCanvas` is the only importer; this module must never import it
 // back (single-direction dependency between the canvas and its collaborators).
 
 import type { ScreenPoint } from '../../domain/camera'
-import { type ColorPreset, resolveColor } from '../../domain/color'
+import { type ColorPreset, PRESET_HEX, resolveColor } from '../../domain/color'
 import {
   EDGE_CONTROL_MAX_PX,
   computeEdgeGeometry,
@@ -42,54 +51,67 @@ import {
   isPlainText,
 } from '../../domain/fileFormat'
 import { fileNodeKind } from '../../domain/naming'
-import {
-  type AnnotationColor,
-  type PdfAnnotation,
-  displayColor,
+import type {
+  AnnotationColor,
+  PdfAnnotation,
 } from '../../domain/pdfAnnotations'
 import { fileNodeOf, isPortal, portalWeight } from '../../domain/portals'
 import type { CardRect } from '../../domain/resize'
-import { SPREAD_METRICS, isSpreadTitle } from '../../domain/spread'
+import { isSpreadTitle } from '../../domain/spread'
 import {
   type CanvasView,
   computeWorldViewportRect,
 } from '../../domain/virtualization'
 import {
-  ARRANGE_ANIMATION_MS,
   EDGE_ARROW_WORLD_PX,
   EDGE_LABEL_FONT_PX,
   EDGE_LABEL_MAX_WIDTH_EM,
   EDGE_LABEL_PADDING_PX,
   EDGE_PASSAGE_MARK_WORLD_PX,
   EDGE_STROKE_WORLD_PX,
+  GROUP_RADIUS,
+  LIFT_SHADOW,
   OVERVIEW_ARROW_MIN_SCREEN_PX,
   OVERVIEW_CARD_WASH_ALPHA,
-  OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX,
   OVERVIEW_LABEL_MIN_FONT_PX,
   OVERVIEW_MIN_EDGE_STROKE_PX,
   OVERVIEW_THEMED_BORDER_ALPHA,
   OVERVIEW_THEMED_CARD_WASH_ALPHA,
   OVERVIEW_TITLE_MIN_CARD_PX,
-  SPREAD_TITLE_WORLD,
   TITLE_BLOCK_LINE_HEIGHT,
   TITLE_BLOCK_WORLD_FONT_PX,
   TITLE_BLOCK_WORLD_PADDING,
+  cardRadius,
 } from '../constants'
+import { titleShown } from '../foldMotion'
 import { type PdfPageLabels, nodeTitleText, wrapTitleLines } from '../lod'
-import type { PageBox, PageFrame } from '../pdf/annotationGeometry'
-import { boxesFor, outlinesFor } from '../pdf/annotationLayer'
+import type { PageFrame } from '../pdf/annotationGeometry'
+import { pageMarks, paintPageMarks } from '../pdf/pageMarks'
 import { READER_METRICS } from '../pdf/readerLayout'
+import type { Pose } from '../tween'
 
 import {
-  type TitleBadge,
+  TITLE_LOOK,
+  type Title,
   type TitleBadgeTone,
-  wearsTitleLine,
-} from './titleLine'
+  type TitleMeasure,
+  titleBox,
+} from './nodeTitle'
 
 const OVERVIEW_CANVAS_CLASS = 'yolo-whiteboard-overview'
 const OVERVIEW_HIDDEN_CLASS = 'yolo-whiteboard-overview-hidden'
 /** How dark bare text's block of ink is drawn, zoomed out past reading it. */
 const OVERVIEW_TEXT_ALPHA = 0.18
+/** A group's wash (`drawGroupWashes`): how much of its colour an open
+ * frame, a collapsed box and a lit one are filled with — the accent's being
+ * lighter, as a full colour against a preset. Its corners are the element's
+ * (GROUP_RADIUS). */
+const GROUP_WASH = {
+  open: 0.08,
+  folded: 0.12,
+  lit: 0.16,
+  litAccent: 0.07,
+} as const
 /** Below this many CSS pixels wide a page is drawn as its card alone, not
  * its picture: there is nothing of the page left to see, and a minimap holds
  * hundreds of pages each narrower than a pixel — scaling every one of their
@@ -109,20 +131,50 @@ type Surface = Readonly<{
   height: number
   text: boolean
   selection: boolean
+  /** The board's own screen, whose cards' content `contentLayer` may draw
+   * — not the minimap's. */
+  screen: boolean
 }>
+
+/**
+ * Another layer that draws some of the cards this one would: the GPU scene
+ * (../gpu/gpuBoard.ts), over this canvas and under the world. Each frame
+ * this layer draws, it starts a pass and asks, card by card, whether the
+ * other draws it; a card it says yes to it draws whole — surface, colour,
+ * border, selection and content — and this layer draws nothing of it but its
+ * title line.
+ */
+export type ContentLayer = Readonly<{
+  begin: () => void
+  /** Whether it draws `node`'s content this frame, laid out at `rect`
+   * (world units) — and, a card in motion (./motions.ts), shown `look.scale`
+   * times that size from its top-left at `look.alpha`, turned and picked up
+   * as `look` says; a yes is a promise to. */
+  claim: (node: BoardNode, rect: CardRect, look?: CardLook) => boolean
+}>
+
+/** How a card in motion is shown, beyond where: scaled from its top-left,
+ * how opaque, turned about its centre (radians), and how far picked up —
+ * what its shadow shows (../tween.ts's `Pose`). */
+export type CardLook = Readonly<{
+  scale: number
+  alpha: number
+  rotate?: number
+  lift?: number
+}>
+
+/** How `node` shown at `pose` looks (`CardLook`). */
+function lookOf(node: BoardNode, pose: Pose): CardLook {
+  return {
+    scale: pose.w / node.w,
+    alpha: pose.opacity,
+    rotate: pose.rotate,
+    lift: pose.lift,
+  }
+}
 
 /** A page's annotations as the overview draws them: its highlights one path
  * per colour, in page fractions, and its framed areas. */
-type PageMarks = Readonly<{
-  highlights: ReadonlyMap<AnnotationColor, Path2D>
-  areas: readonly Readonly<{ color: AnnotationColor; box: PageBox }>[]
-}>
-
-/** By the page's list of annotations, then by where its PDF points land. */
-const pageMarksCache = new WeakMap<
-  readonly PdfAnnotation[],
-  WeakMap<PageFrame, PageMarks>
->()
 
 /**
  * Concrete colour values for one draw.
@@ -154,8 +206,8 @@ type Palette = Readonly<{
   /** What each PDF annotation colour paints with (styles/pdf/
    * annotations.css). */
   annotations: Readonly<Record<AnnotationColor, string>>
-  /** What each title line badge is tinted with (styles/cards/
-   * title-line.css). */
+  /** What each title's badge is tinted with (styles/cards/
+   * node-title.css). */
   badges: Readonly<Record<TitleBadgeTone, string>>
   /** A dark theme, which shows PDF pages inverted (styles/pdf/card.css). */
   dark: boolean
@@ -183,15 +235,24 @@ export type OverviewLayerCallbacks = Readonly<{
   getView: () => CanvasView
   /** Every non-group node, in board order — groups keep their DOM. */
   getCardNodes: () => readonly BoardNode[]
-  /** How wide an open spread's title may run before its name wraps, in
-   * world units (domain/spread.ts's `spreadTitleMaxWidth`). */
-  spreadTitleMaxWidth: (id: NodeId) => number
-  /** What a card's title line says it is (./titleLine.ts's
-   * `titleBadgeOf`), or null for a card without one. */
-  titleBadge: (node: BoardNode) => TitleBadge | null
-  /** The groups, which only the minimap draws (`paintBoard`): in the tier
-   * they keep their DOM. */
+  /** The title a card wears (./nodeTitle.ts's `titleOf`), or null. */
+  titleOf: (node: BoardNode) => Title | null
+  /** How much a node's title is scaled up to be read (canvas.ts's
+   * `titleScaleOf`). */
+  titleScale: (id: NodeId) => number
+  /** How wide titles lay out, in the DOM's font (./nodeTitle.ts). */
+  titleMeasure: () => TitleMeasure
+  /** The groups. Their frames, titles and borders are their DOM's at every
+   * tier, but their washes are drawn here, under the cards
+   * (`drawGroupWashes`); the minimap draws them whole (`paintBoard`). */
   getGroupNodes: () => readonly BoardNode[]
+  /** The frame a node behind a portal shows through, which its group's wash
+   * is cut to; null for the board's own. */
+  portalClipOf: (
+    id: NodeId,
+  ) => Readonly<{ x: number; y: number; w: number; h: number }> | null
+  /** The group a drag in progress has lit, whose wash deepens. */
+  litGroup: () => NodeId | null
   getEdges: () => readonly Edge[]
   /** What is behind each open portal (domain/portals.ts), cut to where it
    * shows through: drawn after the board's own, each in its frame.
@@ -208,12 +269,26 @@ export type OverviewLayerCallbacks = Readonly<{
   /** Whether the card has its DOM in the world layer now — outside the tier,
    * the cards that do not are the ones this layer draws (`render`). */
   isMounted: (id: NodeId) => boolean
+  /** Whether the card is one the tier leaves to its own DOM — a page kept
+   * up, and showing (canvas.ts's `keepPagesUp`) — which this layer must not
+   * draw as well: its title has no surface, and would show over the one
+   * drawn here. */
+  isKeptUp: (id: NodeId) => boolean
   /**
    * Live rectangles for the nodes a drag or a resize is moving, or null when
    * nothing is. In the DOM tiers this feedback is a `transform` on the card's
    * element; here it is the same numbers, drawn.
    */
   getLiveRects: () => ReadonlyMap<NodeId, CardRect> | null
+  /** Where a node in motion is shown now (./motions.ts), or null for one
+   * shown where the board has it. */
+  poseOf: (id: NodeId) => Pose | null
+  /** Cards that have left the board and are shown on their way out
+   * (./motions.ts's `departures`), drawn with the board's own. */
+  departures: () => Iterable<Readonly<{ node: BoardNode; pose: Pose }>>
+  /** What the collapsed groups show in their boxes, where (canvas.ts's
+   * `foldedShown`), drawn with the board's own. */
+  folded: () => Iterable<Readonly<{ node: BoardNode; pose: Pose }>>
   /** What a PDF card's or a sheet's title says about its page — see
    * ui/lod.ts's `nodeTitleText`. */
   pdfPageLabels: PdfPageLabels
@@ -221,6 +296,9 @@ export type OverviewLayerCallbacks = Readonly<{
    * the theme shows it — for a PDF card, the one of its page `page` — or
    * null while it has none. */
   picture: (node: BoardNode, dark: boolean, page?: number) => ImageBitmap | null
+  /** What draws some cards' content instead of their pictures, if
+   * anything does. */
+  contentLayer: () => ContentLayer | null
   /** The annotations on a page that has a picture, and where its PDF points
    * land on it (../pictures/pdfPages.ts's `pageFrame`); null when there are
    * none to draw. */
@@ -253,21 +331,12 @@ export class OverviewLayer {
    * Kept in world units, so a zoom does not invalidate them; dropped with the
    * palette, whose font they were measured in. */
   private readonly titleLines = new Map<string, readonly string[]>()
-  /** Cards in flight — see `animate`. */
-  private readonly motions = new Map<
-    NodeId,
-    Readonly<{
-      direction: 'in' | 'out'
-      offset: Readonly<{ x: number; y: number }>
-      delay: number
-      start: number
-    }>
-  >()
-  /** Where each title line was last drawn, in world units. */
+  /** Where each title was last drawn, in world units. */
   private readonly titleRects = new Map<
     NodeId,
     Readonly<{ x: number; y: number; w: number; h: number }>
   >()
+
   /** Viewport size in CSS pixels, pushed in rather than measured: reading it
    * here would force a layout flush on a frame that has just written the
    * world's transform. `WhiteboardCanvas` already measures the viewport on its
@@ -355,8 +424,8 @@ export class OverviewLayer {
       this.dirty = true
       return
     }
-    this.motions.clear()
     this.clear()
+    this.callbacks.contentLayer()?.begin()
   }
 
   /** The board, the camera or the selection moved: the next frame redraws.
@@ -401,7 +470,7 @@ export class OverviewLayer {
   ): void {
     this.palette ??= this.readPalette(ctx)
     const live = this.callbacks.getLiveRects()
-    const surface = { ...size, text: false, selection: false }
+    const surface = { ...size, text: false, selection: false, screen: false }
     this.drawGroups(ctx, view, live)
     this.drawBoard(ctx, view, surface, live)
     ctx.globalAlpha = 1
@@ -417,9 +486,11 @@ export class OverviewLayer {
     surface: Surface,
     live: ReadonlyMap<NodeId, CardRect> | null,
     skipBehind?: (id: NodeId) => boolean,
+    /** The board's own cards its DOM shows in the tier (`isKeptUp`). */
+    keptUp?: (id: NodeId) => boolean,
   ): void {
     this.drawEdges(ctx, view, surface, live)
-    this.drawCards(ctx, view, surface, live)
+    this.drawCards(ctx, view, surface, live, keptUp)
     this.inPortals(ctx, view, (layer) => {
       this.drawEdges(ctx, view, surface, live, layer.edges, layer.scale)
       this.drawCards(
@@ -433,7 +504,7 @@ export class OverviewLayer {
       )
       return true
     })
-    this.drawFrames(ctx, view, surface, live)
+    this.drawFrames(ctx, view, surface, live, keptUp)
     this.inPortals(ctx, view, (layer) =>
       this.drawFrames(ctx, view, surface, live, skipBehind, layer.nodes),
     )
@@ -534,6 +605,77 @@ export class OverviewLayer {
     return drew
   }
 
+  /**
+   * Every group's wash — the faint fill of its colour its frame is — under
+   * every card. The rest of a group is its element's, in the world layer
+   * over the board's drawing; its wash cannot be: a fill over the GPU scene
+   * and this canvas tinted every card it held with it. Drawn where the
+   * group is shown (a frame reaching out, carried, folding), in its own
+   * colour or the board's grey, deeper while a drag has it lit — in the
+   * accent for a group of no colour — and cut to the portal it is behind.
+   * Whether any was drawn.
+   */
+  private drawGroupWashes(
+    ctx: CanvasRenderingContext2D,
+    view: CanvasView,
+    surface: Surface,
+    live: ReadonlyMap<NodeId, CardRect> | null,
+  ): boolean {
+    const palette = this.palette
+    if (!palette) return false
+    const lit = this.callbacks.litGroup()
+    let drew = false
+    for (const node of this.callbacks.getGroupNodes()) {
+      const rect = this.callbacks.poseOf(node.id) ?? live?.get(node.id) ?? node
+      const x = rect.x * view.scale + view.tx
+      const y = rect.y * view.scale + view.ty
+      const w = rect.w * view.scale
+      const h = rect.h * view.scale
+      if (x >= surface.width || y >= surface.height || x + w <= 0 || y + h <= 0)
+        continue
+      const own = this.colorOf(node, palette)
+      const folded = node.type === 'group' && node.stash !== undefined
+      const alpha =
+        node.id === lit
+          ? own === null
+            ? GROUP_WASH.litAccent
+            : GROUP_WASH.lit
+          : folded
+            ? GROUP_WASH.folded
+            : GROUP_WASH.open
+      const clip = this.callbacks.portalClipOf(node.id)
+      ctx.save()
+      if (clip) {
+        ctx.beginPath()
+        ctx.rect(
+          clip.x * view.scale + view.tx,
+          clip.y * view.scale + view.ty,
+          clip.w * view.scale,
+          clip.h * view.scale,
+        )
+        ctx.clip()
+      }
+      ctx.globalAlpha = alpha
+      ctx.fillStyle =
+        own ?? (node.id === lit ? palette.accent : palette.neutral)
+      ctx.beginPath()
+      ctx.roundRect(
+        x,
+        y,
+        w,
+        h,
+        (folded ? GROUP_RADIUS.folded : GROUP_RADIUS.open) *
+          view.scale *
+          (rect.w / node.w),
+      )
+      ctx.fill()
+      ctx.restore()
+      drew = true
+    }
+    ctx.globalAlpha = 1
+    return drew
+  }
+
   /** The groups as frames: a faint wash of their colour and its border —
    * the group stylesheet's look with the label left out, which at a
    * minimap's size would be a smudge. */
@@ -541,11 +683,12 @@ export class OverviewLayer {
     ctx: CanvasRenderingContext2D,
     view: CanvasView,
     live: ReadonlyMap<NodeId, CardRect> | null,
+    groups: readonly BoardNode[] = this.callbacks.getGroupNodes(),
   ): void {
     const palette = this.palette
     if (!palette) return
     ctx.lineWidth = 1
-    for (const node of this.callbacks.getGroupNodes()) {
+    for (const node of groups) {
       const rect = live?.get(node.id) ?? node
       const color = this.colorOf(node, palette) ?? palette.neutral
       const x = rect.x * view.scale + view.tx
@@ -598,14 +741,21 @@ export class OverviewLayer {
       height: this.height,
       text: true,
       selection: true,
+      screen: true,
     }
+    this.callbacks.contentLayer()?.begin()
     // Recorded as the frame draws them — the board's own and every
     // portal's — so cleared once, before any.
     this.titleRects.clear()
-    this.drawBoard(ctx, view, surface, live, (id) =>
-      this.callbacks.isMounted(id),
+    this.drawGroupWashes(ctx, view, surface, live)
+    this.drawBoard(
+      ctx,
+      view,
+      surface,
+      live,
+      (id) => this.callbacks.isMounted(id),
+      (id) => this.callbacks.isKeptUp(id),
     )
-    this.drawMotions(ctx, view)
     ctx.globalAlpha = 1
   }
 
@@ -643,9 +793,12 @@ export class OverviewLayer {
       height: this.height,
       text: true,
       selection: true,
+      screen: true,
     }
+    this.callbacks.contentLayer()?.begin()
     const live = this.callbacks.getLiveRects()
     const mounted = (id: NodeId) => this.callbacks.isMounted(id)
+    const washed = this.drawGroupWashes(ctx, view, surface, live)
     const ownDrew = this.drawCards(ctx, view, surface, live, mounted)
     const portalsDrew = this.inPortals(ctx, view, (layer) =>
       this.drawCards(
@@ -662,7 +815,8 @@ export class OverviewLayer {
     const portalFramesDrew = this.inPortals(ctx, view, (layer) =>
       this.drawFrames(ctx, view, surface, live, mounted, layer.nodes),
     )
-    const drew = ownDrew || portalsDrew || ownFramesDrew || portalFramesDrew
+    const drew =
+      washed || ownDrew || portalsDrew || ownFramesDrew || portalFramesDrew
     ctx.globalAlpha = 1
     if (drew === this.underlay) return
     this.underlay = drew
@@ -671,86 +825,77 @@ export class OverviewLayer {
   }
 
   /**
-   * Moves a card in from `offset` (world units from where it is) while it
-   * fades in, or out to it while it fades away — the overview tier's side of
-   * a PDF spread being dealt out or gathered back (canvas.ts). The DOM tiers
-   * do this with Web Animations on the elements; here there are no elements,
-   * so the canvas carries the motion and redraws every frame until it ends.
-   * A card that has gone out stays unseen until it leaves the board.
+   * The cards in motion this frame that the content layer does not draw
+   * (`drawCards`), each where it is shown (./motions.ts) and as opaque —
+   * card by card rather than batched, since each has its own opacity, and
+   * over the cards at rest. Drawn as they are drawn at rest, so nothing
+   * changes the frame one stops moving: its surface, its wash, its picture,
+   * its border, and its title block where it has no picture. Whether any
+   * was drawn.
    */
-  animate(
-    id: NodeId,
-    motion: Readonly<{
-      direction: 'in' | 'out'
-      offset: Readonly<{ x: number; y: number }>
-      delay: number
-    }>,
-  ): void {
-    if (!this.active) return
-    this.motions.set(id, {
-      ...motion,
-      start: this.context.getWindow().performance.now(),
-    })
-    this.dirty = true
-  }
-
-  /** Puts cards back where they are, at full opacity, mid-motion or not. */
-  stopAnimating(ids: Iterable<NodeId>): void {
-    for (const id of ids) this.motions.delete(id)
-    this.dirty = true
-  }
-
-  /** The cards in motion, each at its own place and opacity; the next frame
-   * is owed while any is still moving. */
-  private drawMotions(ctx: CanvasRenderingContext2D, view: CanvasView): void {
+  private drawMoving(
+    ctx: CanvasRenderingContext2D,
+    view: CanvasView,
+    moving: readonly Readonly<{ node: BoardNode; pose: Pose }>[],
+  ): boolean {
     const palette = this.palette
-    if (!palette || this.motions.size === 0) return
-    const now = this.context.getWindow().performance.now()
-    /** A card came to rest this frame: the next is still owed, since it is
-     * `drawCards` that draws it from there on. */
-    let landed = false
-    let moving = false
-    for (const [id, motion] of this.motions) {
-      const node = this.callbacks.getNode(id)
-      const elapsed = now - motion.start - motion.delay
-      const t = Math.min(1, Math.max(0, elapsed / ARRANGE_ANIMATION_MS))
-      if (!node) {
-        this.motions.delete(id)
-        continue
-      }
-      // Drawn here on the frame it arrives too — `drawCards` skipped it
-      // this frame — and handed back to `drawCards` from the next.
-      if (motion.direction === 'in' && t >= 1) {
-        this.motions.delete(id)
-        landed = true
-      }
-      if (t < 1) moving = true
-      // ARRANGE_ANIMATION_EASING's curve, near enough for 220ms: fast out
-      // of the start, settling into the end.
-      const eased = 1 - (1 - t) ** 4
-      const away = motion.direction === 'in' ? 1 - eased : eased
-      const alpha = 1 - away
+    if (!palette) return false
+    let drew = false
+    const dpr = this.context.getWindow().devicePixelRatio || 1
+    for (const { node, pose } of moving) {
+      const alpha = pose.opacity
       if (alpha <= 0) continue
-      const x = (node.x + motion.offset.x * away) * view.scale + view.tx
-      const y = (node.y + motion.offset.y * away) * view.scale + view.ty
-      const w = node.w * view.scale
-      const h = node.h * view.scale
+      drew = true
+      const x = pose.x * view.scale + view.tx
+      const y = pose.y * view.scale + view.ty
+      const w = pose.w * view.scale
+      const h = pose.h * view.scale
+      ctx.save()
+      if (pose.rotate) {
+        ctx.translate(x + w / 2, y + h / 2)
+        ctx.rotate(pose.rotate)
+        ctx.translate(-x - w / 2, -y - h / 2)
+      }
       ctx.globalAlpha = alpha
       ctx.fillStyle = palette.background
-      ctx.fillRect(x, y, w, h)
-      // The wash it wears once it lands (`drawCards`), or it would change
-      // the frame it stops moving.
+      // Picked up, its surface casts the shadow — in the card's units, as
+      // the card's own does (drag.css). A shadow's offset and blur are in
+      // device pixels, turned by nothing: it falls straight down whatever
+      // the card does.
+      const lift = pose.lift ?? 0
+      if (lift > 0) {
+        const unit = (pose.w / node.w) * view.scale * dpr
+        ctx.shadowColor = `rgba(0, 0, 0, ${LIFT_SHADOW.alpha * lift})`
+        ctx.shadowBlur = LIFT_SHADOW.blur * unit
+        ctx.shadowOffsetY = LIFT_SHADOW.offsetY * unit
+      }
+      // Its corners as they are where it comes to rest (`cardRadius`): drawn
+      // square, a card set off from or arriving at its place showed a square
+      // frame round it.
+      const radius = Math.min(
+        cardRadius(node) * view.scale * (pose.w / node.w),
+        w / 2,
+        h / 2,
+      )
+      ctx.beginPath()
+      ctx.roundRect(x, y, w, h, radius)
+      ctx.fill()
+      ctx.shadowColor = 'transparent'
+      ctx.shadowBlur = 0
+      ctx.shadowOffsetY = 0
+      ctx.save()
+      ctx.clip()
       const picture = this.pictureOf(node, { w }, palette.dark)
       const own = this.colorOf(node, palette)
       if (!picture || own !== null) {
         ctx.globalAlpha =
           alpha *
-          (picture ? OVERVIEW_THEMED_CARD_WASH_ALPHA : OVERVIEW_CARD_WASH_ALPHA)
+          (picture
+            ? OVERVIEW_THEMED_CARD_WASH_ALPHA[palette.dark ? 'dark' : 'light']
+            : OVERVIEW_CARD_WASH_ALPHA)
         ctx.fillStyle = own ?? palette.neutral
         ctx.fillRect(x, y, w, h)
       }
-      // Its pages, as they will be drawn once it lands (`drawCards`), and
-      // then no title: a PDF's stays put, drawn by `drawCards` throughout.
       ctx.globalAlpha = alpha
       const pictured = this.drawPicture(
         ctx,
@@ -760,9 +905,7 @@ export class OverviewLayer {
         view.scale,
         picture,
       )
-      // The border it will have when it lands (`drawCards`): a selection's
-      // ring, the faint accent of a selected spread's sheet, or the plain
-      // one — so nothing changes the frame it stops.
+      ctx.restore()
       const selected = this.callbacks.isSelected(node.id)
       const ofSelected =
         !selected &&
@@ -771,21 +914,30 @@ export class OverviewLayer {
       ctx.globalAlpha = ofSelected ? alpha * 0.45 : alpha
       ctx.lineWidth = selected ? 2 : 1
       ctx.strokeStyle = selected || ofSelected ? palette.accent : palette.border
+      const inset = ctx.lineWidth / 2
       ctx.beginPath()
-      this.strokeRectPath(ctx, { x, y, w, h })
+      ctx.roundRect(
+        x + inset,
+        y + inset,
+        Math.max(0, w - ctx.lineWidth),
+        Math.max(0, h - ctx.lineWidth),
+        Math.max(0, radius - inset),
+      )
       ctx.stroke()
       ctx.globalAlpha = alpha
       ctx.lineWidth = 1
-      if (pictured || w < OVERVIEW_TITLE_MIN_CARD_PX) continue
-      const title = nodeTitleText(node, this.callbacks.pdfPageLabels)
-      ctx.font = `500 ${TITLE_BLOCK_WORLD_FONT_PX * view.scale}px ${palette.fontFamily}`
-      ctx.fillStyle = palette.text
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      ctx.fillText(title, x + w / 2, y + h / 2, w)
+      if (!pictured && w >= OVERVIEW_TITLE_MIN_CARD_PX) {
+        const title = nodeTitleText(node, this.callbacks.pdfPageLabels)
+        ctx.font = `500 ${TITLE_BLOCK_WORLD_FONT_PX * view.scale * (pose.w / node.w)}px ${palette.fontFamily}`
+        ctx.fillStyle = palette.text
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(title, x + w / 2, y + h / 2, w)
+      }
+      ctx.restore()
     }
     ctx.globalAlpha = 1
-    if (moving || landed) this.dirty = true
+    return drew
   }
 
   destroy(): void {
@@ -831,19 +983,19 @@ export class OverviewLayer {
     }
     return {
       presets: {
-        '1': read('--yolo-whiteboard-color-1', '#e93147'),
-        '2': read('--yolo-whiteboard-color-2', '#ec7500'),
-        '3': read('--yolo-whiteboard-color-3', '#e0ac00'),
-        '4': read('--yolo-whiteboard-color-4', '#08b94e'),
-        '5': read('--yolo-whiteboard-color-5', '#00bfbc'),
-        '6': read('--yolo-whiteboard-color-6', '#7852ee'),
+        '1': read('--yolo-whiteboard-color-1', PRESET_HEX['1']),
+        '2': read('--yolo-whiteboard-color-2', PRESET_HEX['2']),
+        '3': read('--yolo-whiteboard-color-3', PRESET_HEX['3']),
+        '4': read('--yolo-whiteboard-color-4', PRESET_HEX['4']),
+        '5': read('--yolo-whiteboard-color-5', PRESET_HEX['5']),
+        '6': read('--yolo-whiteboard-color-6', PRESET_HEX['6']),
       },
       neutral: read('--yolo-whiteboard-color', '#c0c0c0'),
-      border: read('--background-modifier-border', '#dcddde'),
+      border: read('--yolo-whiteboard-card-border', '#e8e8e8'),
       accent: read('--interactive-accent', '#7c3aed'),
       text: read('--text-normal', '#222222'),
       muted: read('--text-muted', '#5c5c5c'),
-      background: read('--background-primary', '#ffffff'),
+      background: read('--yolo-whiteboard-card-background', '#ffffff'),
       fontFamily: style.fontFamily || 'sans-serif',
       annotations: {
         yellow: read('--color-yellow', '#e0ac00'),
@@ -855,6 +1007,8 @@ export class OverviewLayer {
       badges: {
         red: read('--color-red', '#e93147'),
         blue: read('--color-blue', '#086ddd'),
+        green: read('--color-green', '#08b94e'),
+        neutral: read('--text-muted', '#5c5c5c'),
       },
       dark: this.styleSourceEl.closest('.theme-dark') !== null,
     }
@@ -866,12 +1020,16 @@ export class OverviewLayer {
    * rather than in the fallback. */
   private parses(ctx: CanvasRenderingContext2D, value: string): boolean {
     const before = ctx.fillStyle
-    ctx.fillStyle = value
-    const accepted = ctx.fillStyle !== before
+    // Tried against two different colours, so a value that happens to be
+    // the one already set — the text colour the last frame's titles left
+    // there, when the theme is read again — is not taken for rejected.
+    const acceptedOver = (probe: string): boolean => {
+      ctx.fillStyle = probe
+      ctx.fillStyle = value
+      return ctx.fillStyle !== probe
+    }
+    const accepted = acceptedOver('#000000') || acceptedOver('#ffffff')
     ctx.fillStyle = before
-    // A value that normalises to exactly what was already set reads as
-    // rejected; accepting the false negative costs a fallback colour, where
-    // the false positive would cost a wrong one.
     return accepted
   }
 
@@ -924,6 +1082,100 @@ export class OverviewLayer {
     nodes: readonly BoardNode[] = this.callbacks.getCardNodes(),
     unit = 1,
   ): boolean {
+    const moving: { node: BoardNode; pose: Pose }[] = []
+    const still = this.drawStillCards(
+      ctx,
+      view,
+      surface,
+      live,
+      moving,
+      skip,
+      nodes,
+      unit,
+    )
+    const own =
+      surface.screen && unit === 1 && nodes === this.callbacks.getCardNodes()
+    if (!own) return this.drawMoving(ctx, view, moving) || still
+    // Over the cards at rest: what the collapsed groups show in their boxes,
+    // then what is on its way into one, then everything in motion.
+    const content = this.callbacks.contentLayer()
+    const boxed = this.drawPosed(
+      ctx,
+      view,
+      surface,
+      this.callbacks.folded(),
+      content,
+    )
+    const flying = this.drawPosed(
+      ctx,
+      view,
+      surface,
+      this.callbacks.departures(),
+      content,
+    )
+    return this.drawMoving(ctx, view, moving) || boxed || flying || still
+  }
+
+  /**
+   * Nodes the board does not have where they are shown — what a collapsed
+   * group shows in its box, a card on its way into one — each at its pose:
+   * by the content layer where it can, as a card in motion is otherwise
+   * (`drawMoving`), and a group as its frame. Whether this canvas drew any.
+   */
+  private drawPosed(
+    ctx: CanvasRenderingContext2D,
+    view: CanvasView,
+    surface: Surface,
+    posed: Iterable<Readonly<{ node: BoardNode; pose: Pose }>>,
+    content: ContentLayer | null,
+  ): boolean {
+    const palette = this.palette
+    if (!palette) return false
+    const unclaimed: { node: BoardNode; pose: Pose }[] = []
+    let drew = false
+    for (const { node, pose } of posed) {
+      const x = pose.x * view.scale + view.tx
+      const y = pose.y * view.scale + view.ty
+      const w = pose.w * view.scale
+      const h = pose.h * view.scale
+      if (x >= surface.width || y >= surface.height || x + w <= 0 || y + h <= 0)
+        continue
+      if (node.type === 'group') {
+        // The frame's look (`drawGroups`), as small as it is shown.
+        const color = this.colorOf(node, palette) ?? palette.neutral
+        ctx.fillStyle = color
+        ctx.globalAlpha = (OVERVIEW_CARD_WASH_ALPHA / 2) * pose.opacity
+        ctx.fillRect(x, y, w, h)
+        ctx.strokeStyle = color
+        ctx.globalAlpha = OVERVIEW_THEMED_BORDER_ALPHA * pose.opacity
+        ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1)
+        drew = true
+        continue
+      }
+      const laidOut = { x: pose.x, y: pose.y, w: node.w, h: node.h }
+      if (content?.claim(node, laidOut, lookOf(node, pose))) continue
+      unclaimed.push({ node, pose })
+    }
+    ctx.globalAlpha = 1
+    return this.drawMoving(ctx, view, unclaimed) || drew
+  }
+
+  /** `drawCards`' cards at rest, batched — and the ones in motion, set
+   * aside in `moving` for `drawMoving` unless the content layer draws them.
+   * Only the board's own cards on screen move: a minimap or a collapsed
+   * group's pictures show where things are, and a portal's cards are where
+   * it shows them. */
+  private drawStillCards(
+    ctx: CanvasRenderingContext2D,
+    view: CanvasView,
+    surface: Surface,
+    live: ReadonlyMap<NodeId, CardRect> | null,
+    moving: { node: BoardNode; pose: Pose }[],
+    skip: ((id: NodeId) => boolean) | undefined,
+    nodes: readonly BoardNode[],
+    unit: number,
+  ): boolean {
+    const posed = surface.screen && unit === 1
     const isSelected = (id: NodeId): boolean =>
       surface.selection && this.callbacks.isSelected(id)
     const palette = this.palette
@@ -943,10 +1195,16 @@ export class OverviewLayer {
     }[] = []
     const texts: typeof visible = []
     const titles: TitleLine[] = []
+    // The board's own cards on its own screen may have their content drawn
+    // by the content layer; a portal's, drawn at its scale, never do.
+    const content =
+      surface.screen && unit === 1 && nodes === this.callbacks.getCardNodes()
+        ? this.callbacks.contentLayer()
+        : null
     for (const node of nodes) {
       if (skip?.(node.id)) continue
-      const moving = this.motions.has(node.id)
-      const rect = live?.get(node.id) ?? node
+      const pose = posed ? this.callbacks.poseOf(node.id) : null
+      const rect = pose ?? live?.get(node.id) ?? node
       const x = rect.x * view.scale + view.tx
       const y = rect.y * view.scale + view.ty
       const w = rect.w * view.scale
@@ -960,34 +1218,45 @@ export class OverviewLayer {
         continue
       }
       const item = { node, x, y, w, h }
-      // Its title line stands where a spread's title does (title-line.css)
-      // — and a PDF's stays drawn here while the card fades in under it: a
-      // spread folding keeps its title in place throughout.
-      const badge = this.callbacks.titleBadge(node)
-      if (badge && wearsTitleLine(node)) {
-        const th = SPREAD_METRICS.titleHeight * typeScale
+      // Its title stands over it as the DOM's does (./nodeTitle.ts) — and a
+      // PDF's stays drawn here while the card fades in under it: a spread
+      // folding keeps its title in place throughout.
+      const title = this.callbacks.titleOf(node)
+      // One in motion carries its title along, as small as it is shown, and
+      // turns it as it turns; shrinking into a fold, the title goes on the
+      // way, and growing out of one, comes (../foldMotion.ts's
+      // `titleShown`). Not by the card's own fading: a PDF card fading in
+      // where its spread folded keeps the title that stayed there.
+      const scale = pose ? Math.min(1, pose.w / node.w) : 1
+      const shown = titleShown(scale)
+      if (title && shown > 0) {
         titles.push({
           node,
-          badge,
+          title,
           x,
-          y: y - SPREAD_METRICS.titleGap * typeScale - th,
+          y,
           w,
-          h: th,
-          // Its own width, never under a page's default (title-line.css).
-          maxW: Math.max(w, SPREAD_METRICS.pageWidth * typeScale),
+          h,
+          shrink: scale,
+          alpha: shown,
+          turn: pose?.rotate
+            ? { x: x + w / 2, y: y + h / 2, angle: pose.rotate }
+            : undefined,
         })
       }
-      // The rest of it is drawn on its own, at its own opacity
-      // (`drawMotions`).
-      if (moving) continue
+      // An open spread's title node is its title and nothing else: still or
+      // carried, there is no card of it to draw.
+      if (title?.own) continue
+      if (pose) {
+        const laidOut = { x: pose.x, y: pose.y, w: node.w, h: node.h }
+        if (!content?.claim(node, laidOut, lookOf(node, pose))) {
+          moving.push({ node, pose })
+        }
+        continue
+      }
+      if (content?.claim(node, rect)) continue
       if (isPlainText(node)) texts.push(item)
-      else if (badge && isSpreadTitle(node)) {
-        titles.push({
-          ...item,
-          badge,
-          maxW: this.callbacks.spreadTitleMaxWidth(node.id) * view.scale,
-        })
-      } else if (!isPortal(node)) visible.push(item)
+      else if (!isPortal(node)) visible.push(item)
     }
     // Bare text has no card to draw: at this distance it is its picture of
     // itself (../pictures/cardPictures.ts) where it has one, and a block of
@@ -1018,7 +1287,7 @@ export class OverviewLayer {
     }
     const drew = texts.length > 0 || (surface.text && titles.length > 0)
     if (visible.length === 0) {
-      if (surface.text) this.drawTitleLines(ctx, view, titles, unit)
+      if (surface.text) this.drawTitles(ctx, view, titles, unit)
       return drew
     }
 
@@ -1052,7 +1321,7 @@ export class OverviewLayer {
       const pictured = pictures.has(card.node.id)
       if (pictured && own === null) continue
       const alpha = pictured
-        ? OVERVIEW_THEMED_CARD_WASH_ALPHA
+        ? OVERVIEW_THEMED_CARD_WASH_ALPHA[palette.dark ? 'dark' : 'light']
         : OVERVIEW_CARD_WASH_ALPHA
       const strength = washes.get(alpha) ?? new Map<string, typeof visible>()
       washes.set(alpha, strength)
@@ -1168,17 +1437,20 @@ export class OverviewLayer {
         ctx.fillText(lines[i], card.x + card.w / 2, top + i * lineHeight)
       }
     }
-    // 6. Title lines, over every card, as the stylesheet stacks them
-    //    (title-line.css).
-    this.drawTitleLines(ctx, view, titles, unit)
+    // 6. Titles, over every card, as the stylesheet stacks them
+    //    (node-title.css).
+    this.drawTitles(ctx, view, titles, unit)
     return true
   }
 
-  /** Title lines as the DOM draws them (title-line.css): the badge and the
-   * name, no box — and a card's ring when it is selected. An open spread's
-   * and its folded card's are the same line in the same place, so folding
-   * one changes nothing about it. */
-  private drawTitleLines(
+  /**
+   * Titles as the DOM draws them (./nodeTitle.ts, node-title.css): the bar,
+   * its mark, the name — cut short where the bar runs out of room — and the
+   * note, at the size `titleScale` holds it at and where
+   * `titleBox` puts it, which is where everything asking about it is told
+   * it is. And a node's ring when it is selected.
+   */
+  private drawTitles(
     ctx: CanvasRenderingContext2D,
     view: CanvasView,
     titles: readonly TitleLine[],
@@ -1186,108 +1458,118 @@ export class OverviewLayer {
   ): void {
     const palette = this.palette
     if (!palette || titles.length === 0) return
-    // What a world unit inside these cards measures on screen (`drawCards`).
+    const measure = this.callbacks.titleMeasure()
+    // What a pixel of the title's own measures on screen, before it is held.
     const typeScale = view.scale * unit
-    // Held at a floor on screen, as a group's label is (constants.ts's
-    // OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX): the name is what an overview is
-    // for. Everything in the line grows by the same factor, upwards from the
-    // title's bottom edge so it never covers the paper, and as far right as
-    // the whole name needs up to the document's width on screen; past that
-    // the name wraps, and the line grows further up — the paper never moves
-    // for it. A grown name wraps sooner, so it can take more lines the
-    // further out the board is. Never narrower than the title's own node
-    // grown, though: a one-column document far out would leave the name a
-    // character or two a line.
-    const grow = Math.max(
-      1,
-      OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX /
-        (SPREAD_TITLE_WORLD.nameFont * typeScale),
-    )
-    const u = typeScale * grow
-    const gap = SPREAD_TITLE_WORLD.gap * u
-    const badgeFont = `600 ${SPREAD_TITLE_WORLD.badgeFont * u}px ${palette.fontFamily}`
-    const nameFont = `500 ${SPREAD_TITLE_WORLD.nameFont * u}px ${palette.fontFamily}`
+    const look = TITLE_LOOK
+    const width = (text: string, size: number, weight: number) =>
+      measure.text(text, size, weight)
     ctx.globalAlpha = 1
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
-    for (const title of titles) {
-      const name = nodeTitleText(title.node)
-      const badgeText = title.badge.text
-      const pad = SPREAD_TITLE_WORLD.padding * u
-      ctx.font = badgeFont
-      const badgeW =
-        ctx.measureText(badgeText).width +
-        SPREAD_TITLE_WORLD.badgePadding * 2 * u
-      ctx.font = nameFont
-      const measure = (text: string) => ctx.measureText(text).width
-      const lines = wrapTitleLines(
-        name,
-        Math.max(title.maxW, title.w * grow) - pad - badgeW - gap - pad,
-        Number.MAX_SAFE_INTEGER,
-        measure,
-      )
-      const nameW = Math.max(0, ...lines.map(measure))
-      const lineH =
-        SPREAD_TITLE_WORLD.nameFont * SPREAD_TITLE_WORLD.nameLineHeight * u
-      const h = Math.max(
-        title.h * grow,
-        lines.length * lineH + SPREAD_TITLE_WORLD.paddingBlock * 2 * u,
-      )
-      const box = {
-        x: title.x,
-        y: title.y + title.h - h,
-        w: Math.max(title.w, pad + badgeW + gap + nameW + pad),
-        h,
+    for (const line of titles) {
+      const { title, turn } = line
+      const alpha = line.alpha ?? 1
+      const shrink = line.shrink ?? 1
+      // Held at a size on screen where it is a landmark (canvas.ts's
+      // `titleScaleOf`).
+      const scale = this.callbacks.titleScale(line.node.id)
+      const u = typeScale * scale
+      const font = (size: number, weight: number) =>
+        `${weight} ${size * u}px ${measure.family}`
+      const content = measure.width(title)
+      // In motion, as much smaller as its node is shown: laid out over the
+      // node at its own size and shrunk with it about its corner, rather
+      // than set in type of another size each frame — a size the text has
+      // not been drawn at is the costliest thing a canvas draws, and a fold
+      // drew every title at a new one on every frame of it.
+      const own =
+        shrink === 1
+          ? line
+          : { x: line.x, y: line.y, w: line.w / shrink, h: line.h / shrink }
+      const box = titleBox(line.node, own, content, scale, typeScale)
+      if (!box) continue
+      const transformed = turn !== undefined || shrink !== 1
+      if (transformed) ctx.save()
+      if (turn) {
+        ctx.translate(turn.x, turn.y)
+        ctx.rotate(turn.angle)
+        ctx.translate(-turn.x, -turn.y)
       }
-      // Where it was drawn is where it is pointed at: the line reaches past
-      // the node's rectangle, and a press on any of it is a press on the
-      // title (`titleLineAt`).
-      this.titleRects.set(title.node.id, {
-        x: (box.x - view.tx) / view.scale,
-        y: (box.y - view.ty) / view.scale,
-        w: box.w / view.scale,
-        h: box.h / view.scale,
+      if (shrink !== 1) {
+        ctx.translate(line.x, line.y)
+        ctx.scale(shrink, shrink)
+        ctx.translate(-line.x, -line.y)
+      }
+      const toWorld = (rect: CardRect): CardRect => ({
+        x: (rect.x - view.tx) / view.scale,
+        y: (rect.y - view.ty) / view.scale,
+        w: rect.w / view.scale,
+        h: rect.h / view.scale,
       })
-      if (this.callbacks.isSelected(title.node.id)) {
+      // Where it was drawn is where it is pointed at: a press on any of it is
+      // a press on its node (`titleLineAt`) — not on one coming or going.
+      if (alpha === 1 && shrink === 1) {
+        this.titleRects.set(line.node.id, toWorld(box))
+      }
+      ctx.globalAlpha = alpha
+      // No surface of its own; the selection's ring when it is selected.
+      if (this.callbacks.isSelected(line.node.id)) {
+        ctx.beginPath()
+        ctx.roundRect(box.x, box.y, box.w, box.h, look.radius * u)
         ctx.strokeStyle = palette.accent
         ctx.lineWidth = 2
-        ctx.beginPath()
-        this.strokeRectPath(ctx, box)
         ctx.stroke()
       }
       const mid = box.y + box.h / 2
-      // The type, on its tint.
-      const badgeH = SPREAD_TITLE_WORLD.badgeHeight * u
-      ctx.globalAlpha = 0.12
+      let x = box.x + (look.border + look.paddingStart) * u
+      // The badge.
+      const badge = look.badge
+      const text = title.badge.text
+      const badgeW =
+        (width(text, badge.size, badge.weight) +
+          text.length * badge.spacing * badge.size +
+          badge.padding * 2) *
+        u
+      const badgeH = badge.height * u
       ctx.fillStyle = palette.badges[title.badge.tone]
-      ctx.fillRect(box.x + pad, mid - badgeH / 2, badgeW, badgeH)
-      ctx.globalAlpha = 1
-      ctx.font = badgeFont
+      ctx.globalAlpha = 0.12 * alpha
+      ctx.beginPath()
+      ctx.roundRect(x, mid - badgeH / 2, badgeW, badgeH, 4 * u)
+      ctx.fill()
+      ctx.globalAlpha = alpha
+      ctx.font = font(badge.size, badge.weight)
+      ctx.fillText(text, x + badge.padding * u, mid)
+      x += badgeW
+      x += look.gap * u
+      // The name, in what the rest leaves it.
+      const labelW = width(title.label, look.label.size, look.label.weight)
+      const room = Math.max(0, labelW - (content - box.w / typeScale / scale))
+      ctx.font = font(look.label.size, look.label.weight)
+      ctx.fillStyle = palette.text
       ctx.fillText(
-        badgeText,
-        box.x + pad + SPREAD_TITLE_WORLD.badgePadding * u,
+        fitText(title.label, room, (text) =>
+          width(text, look.label.size, look.label.weight),
+        ),
+        x,
         mid,
       )
-      ctx.font = nameFont
-      ctx.fillStyle = palette.text
-      const top = mid - ((lines.length - 1) * lineH) / 2
-      for (let i = 0; i < lines.length; i += 1) {
-        ctx.fillText(lines[i], box.x + pad + badgeW + gap, top + i * lineH)
+      x += (room + look.gap) * u
+      if (title.note !== null) {
+        ctx.font = font(look.note.size, look.note.weight)
+        ctx.fillStyle = palette.muted
+        ctx.fillText(title.note, x, mid)
+        x +=
+          (width(title.note, look.note.size, look.note.weight) + look.gap) * u
       }
+      if (transformed) ctx.restore()
     }
+    ctx.globalAlpha = 1
     ctx.lineWidth = 1
   }
 
-  /** Where the canvas last drew a card's title line (world units), which at
-   * this tier grows past its node to stay readable; null when it drew none,
-   * or the tier is not showing. */
-  titleRect(id: NodeId): CardRect | null {
-    if (!this.active) return null
-    return this.titleRects.get(id) ?? null
-  }
-
-  /** The card whose drawn title line is under `point` (world units), if
-   * any — the line reaches past its node's rectangle at this tier. */
+  /** The card whose drawn title is under `point` (world units), if any — a
+   * title reaches past its node's rectangle. */
   titleLineAt(point: Readonly<{ x: number; y: number }>): NodeId | null {
     if (!this.active) return null
     for (const [id, rect] of this.titleRects) {
@@ -1382,18 +1664,18 @@ export class OverviewLayer {
     return true
   }
 
-  /**
-   * A page's annotations over its picture at `page` (screen pixels), as a
-   * reader's annotation layer draws them (styles/pdf/annotations.css): a
-   * highlight one shape over its lines, multiplied into the page — screened
-   * into the inverted one of a dark theme — and a framed area a box with a
-   * faint wash.
-   *
-   * The highlights are one path per colour in page fractions, made once per
-   * list of annotations (`pageMarks`) and drawn through the page's rectangle
-   * as a transform: a board of annotated pages costs a fill per colour per
-   * page, not a path rebuilt point by point every frame.
-   */
+  /** How a PDF page is shown in the theme: inverted in a dark one, and the
+   * colours its annotations are painted in; null before the overview has
+   * read its palette. */
+  pagePalette(): Readonly<{
+    dark: boolean
+    annotations: Readonly<Record<AnnotationColor, string>>
+  }> | null {
+    return this.palette
+  }
+
+  /** A page's annotations over its picture at `page` (screen pixels):
+   * ../pdf/pageMarks.ts's. */
   private drawAnnotations(
     ctx: CanvasRenderingContext2D,
     path: string,
@@ -1404,74 +1686,10 @@ export class OverviewLayer {
     const palette = this.palette
     const shown = this.callbacks.pageAnnotations(path, pageNumber)
     if (!palette || !shown) return
-    const marks = this.pageMarks(shown.annotations, shown.frame)
-    const alpha = ctx.globalAlpha
-    ctx.save()
-    if (marks.highlights.size > 0) {
-      ctx.save()
-      ctx.translate(page.x, page.y)
-      ctx.scale(page.w, page.h)
-      ctx.globalCompositeOperation = dark ? 'screen' : 'multiply'
-      ctx.globalAlpha = alpha * (dark ? 0.4 : 0.45)
-      for (const [color, outline] of marks.highlights) {
-        ctx.fillStyle = palette.annotations[color]
-        ctx.fill(outline)
-      }
-      ctx.restore()
-    }
-    ctx.lineWidth = 1
-    for (const { color, box } of marks.areas) {
-      const x = page.x + box.left * page.w
-      const y = page.y + box.top * page.h
-      const w = (box.right - box.left) * page.w
-      const h = (box.bottom - box.top) * page.h
-      ctx.fillStyle = palette.annotations[color]
-      ctx.globalAlpha = alpha * 0.1
-      ctx.fillRect(x, y, w, h)
-      ctx.strokeStyle = palette.annotations[color]
-      ctx.globalAlpha = alpha
-      ctx.strokeRect(x, y, w, h)
-    }
-    ctx.restore()
-  }
-
-  /** A page's annotations as the overview draws them, made once per list —
-   * a store hands out a new one only when the page's annotations change. */
-  private pageMarks(
-    annotations: readonly PdfAnnotation[],
-    frame: PageFrame,
-  ): PageMarks {
-    let perFrame = pageMarksCache.get(annotations)
-    if (!perFrame) {
-      perFrame = new WeakMap()
-      pageMarksCache.set(annotations, perFrame)
-    }
-    const cached = perFrame.get(frame)
-    if (cached) return cached
     // The view's own window's, like everything else it draws with.
     const win = this.context.getWindow() as Window & typeof globalThis
-    const highlights = new Map<AnnotationColor, Path2D>()
-    const areas: PageMarks['areas'][number][] = []
-    for (const annotation of annotations) {
-      const color = displayColor(annotation.color)
-      if (annotation.type === 'area') {
-        for (const box of boxesFor(annotation, frame))
-          areas.push({ color, box })
-        continue
-      }
-      const outline = highlights.get(color) ?? new win.Path2D()
-      highlights.set(color, outline)
-      for (const points of outlinesFor(annotation, frame)) {
-        points.forEach(([x, y], at) => {
-          if (at === 0) outline.moveTo(x, y)
-          else outline.lineTo(x, y)
-        })
-        outline.closePath()
-      }
-    }
-    const marks = { highlights, areas }
-    perFrame.set(frame, marks)
-    return marks
+    const marks = pageMarks(shown.annotations, shown.frame, win.Path2D)
+    paintPageMarks(ctx, marks, page, palette.annotations, dark)
   }
 
   /** A card's title in the lines its title block would give it. Measured at
@@ -1604,11 +1822,14 @@ export class OverviewLayer {
       const fromNode = this.callbacks.getNode(edge.fromNode)
       const toNode = this.callbacks.getNode(edge.toNode)
       if (!fromNode || !toNode) continue
-      const from = {
-        id: edge.fromNode,
-        ...(live?.get(edge.fromNode) ?? fromNode),
-      }
-      const to = { id: edge.toNode, ...(live?.get(edge.toNode) ?? toNode) }
+      // To where each end is shown: moving (./motions.ts) on the board's
+      // own screen, held by a gesture, or at rest.
+      const shown = (id: NodeId, node: BoardNode) =>
+        (surface.screen && unit === 1 ? this.callbacks.poseOf(id) : null) ??
+        live?.get(id) ??
+        node
+      const from = { id: edge.fromNode, ...shown(edge.fromNode, fromNode) }
+      const to = { id: edge.toNode, ...shown(edge.toNode, toNode) }
       if (
         Math.min(from.x, to.x) - margin > world.right ||
         Math.max(from.x + from.w, to.x + to.w) + margin < world.left ||
@@ -1740,10 +1961,9 @@ export class OverviewLayer {
    *
    * One line, ellipsised at the stylesheet's `max-width`, where the element
    * wraps: wrapping buys a second row of type this small, which is not a
-   * trade. The chip is a plain rectangle rather than the element's rounded
-   * one — its radius is 4 world units, under a pixel and a half here, so the
-   * corners are a rounding error and `fillRect` is what a rounding error
-   * should cost.
+   * trade. The chip is the element's pill — ends fully round, a hairline of
+   * the card border — since at this zoom its shape is most of what is left
+   * of it.
    */
   private drawEdgeLabels(
     ctx: CanvasRenderingContext2D,
@@ -1789,15 +2009,22 @@ export class OverviewLayer {
     if (drawn.length === 0) return
 
     ctx.fillStyle = palette.background
+    ctx.strokeStyle = palette.border
+    ctx.lineWidth = root
+    ctx.beginPath()
     for (const label of drawn) {
-      ctx.fillRect(
+      const h = lineHeight + padY * 2
+      ctx.roundRect(
         label.x - padX,
         label.y - lineHeight / 2 - padY,
         label.width + padX * 2,
-        lineHeight + padY * 2,
+        h,
+        h / 2,
       )
     }
-    ctx.fillStyle = palette.text
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = palette.muted
     for (const label of drawn) ctx.fillText(label.text, label.x, label.y)
   }
 
@@ -1849,19 +2076,42 @@ export class OverviewLayer {
   }
 }
 
-/** A title line the canvas draws: an open spread's title node, or the
- * strip over a card that wears one (`drawTitleLines`). Screen pixels. */
+/** A title the canvas draws (`drawTitles`) over the node at `x, y, w, h`,
+ * screen pixels: an open spread's, which is its node, or one over a card. */
 type TitleLine = Readonly<{
   node: BoardNode
-  badge: TitleBadge
+  title: Title
   x: number
   y: number
   w: number
   h: number
-  /** How wide its line may run before the name wraps (title-line.css): the
-   * document's width, a folded card's being its own. Screen pixels. */
-  maxW: number
+  /** Its node shown at this much of its own size, in motion: the title is
+   * as much smaller. */
+  shrink?: number
+  /** How much of it shows, in motion. */
+  alpha?: number
+  /** Turned with its card, picked up: by `angle` radians about the card's
+   * centre, screen pixels. */
+  turn?: Readonly<{ x: number; y: number; angle: number }>
 }>
+
+/** `text`, cut short with an ellipsis to fit in `room` as `measure`
+ * measures it. */
+function fitText(
+  text: string,
+  room: number,
+  measure: (text: string) => number,
+): string {
+  if (measure(text) <= room + 0.5) return text
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (measure(`${text.slice(0, mid)}…`) <= room) low = mid
+    else high = mid - 1
+  }
+  return low === 0 ? '' : `${text.slice(0, low)}…`
+}
 
 /** A PDF card as its reader: not an open spread's title. */
 function isFoldedPdf(

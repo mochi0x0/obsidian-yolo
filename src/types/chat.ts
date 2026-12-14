@@ -138,6 +138,11 @@ export type ChatUserMessage = {
    * an empty array means it was stamped with nothing to say.
    */
   injectedContext?: InjectedContextPart[]
+  /**
+   * Sent while the agent was still working and handed to it mid-turn, so it
+   * steers the turn already under way instead of opening a new one.
+   */
+  deliveredMidTurn?: true
 }
 /** An image is kept by vault path and read when the request is built. */
 export type InjectedContextPart =
@@ -169,6 +174,12 @@ export type ChatAssistantMessage = {
     generationState?: 'streaming' | 'completed' | 'aborted' | 'error'
     errorMessage?: string
     errorDetail?: ChatErrorDetail
+    /**
+     * Set while the provider has turned the request away (rate limit,
+     * overload) before any output and the turn is waiting to send it again;
+     * cleared once the answer starts or the turn ends.
+     */
+    autoRetry?: { attempt: number; maxAttempts: number }
     llmDebugTraceId?: string
     providerMetadata?: ProviderMetadata
     sourceUserMessageId?: string
@@ -306,6 +317,7 @@ export type SerializedChatUserMessage = {
   reasoningLevel?: string
   timeContext?: string
   injectedContext?: InjectedContextPart[]
+  deliveredMidTurn?: true
 }
 export type SerializedChatAssistantMessage = {
   role: 'assistant'

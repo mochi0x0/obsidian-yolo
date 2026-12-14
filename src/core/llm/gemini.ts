@@ -207,7 +207,6 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
   private buildRestBody(
     request: LLMRequestNonStreaming | LLMRequestStreaming,
     model: ChatModel,
-    options?: LLMOptions,
   ): string {
     const systemMessages = request.messages.filter((m) => m.role === 'system')
     const systemInstructionText =
@@ -246,7 +245,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
       }
     }
 
-    const prepared = GeminiProvider.prepareTools(request, model, options)
+    const prepared = GeminiProvider.prepareTools(request, model)
 
     const restBody: Record<string, unknown> = {
       contents: GeminiProvider.buildRequestContents(request.messages),
@@ -281,7 +280,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
       const fetchRequest: GeminiFetchRequest = {
         url: this.buildUrl(request.model, 'generateContent'),
         headers: this.buildHeaders(),
-        body: this.buildRestBody(request, model, options),
+        body: this.buildRestBody(request, model),
       }
 
       return await runWithRequestTransport({
@@ -352,7 +351,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
       const fetchRequest: GeminiFetchRequest = {
         url: this.buildUrl(request.model, 'streamGenerateContent', 'alt=sse'),
         headers: this.buildHeaders(),
-        body: this.buildRestBody(request, model, options),
+        body: this.buildRestBody(request, model),
       }
 
       return await runWithRequestTransportForStream({
@@ -366,7 +365,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
             request: fetchRequest,
             model: request.model,
             signal,
-            parse: GeminiProvider.parseStreamingResponseChunk,
+            parse: GeminiProvider.createStreamingChunkParser(),
             context: this.transportContext,
           }),
         createObsidianStream: (signal) =>
@@ -375,7 +374,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
             request: fetchRequest,
             model: request.model,
             signal,
-            parse: GeminiProvider.parseStreamingResponseChunk,
+            parse: GeminiProvider.createStreamingChunkParser(),
             context: this.transportContext,
           }),
         createNodeStream: (signal) =>
@@ -384,7 +383,7 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
             request: fetchRequest,
             model: request.model,
             signal,
-            parse: GeminiProvider.parseStreamingResponseChunk,
+            parse: GeminiProvider.createStreamingChunkParser(),
             context: this.transportContext,
           }),
       })
@@ -762,23 +761,6 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
     }
   }
 
-  private static mapFunctionCallDelta(
-    call: GeminiFunctionCallWithMetadata | undefined,
-    index: number,
-  ): ToolCallDelta | null {
-    const base = this.mapFunctionCall(call)
-    if (!base) {
-      return null
-    }
-    return {
-      index,
-      id: base.id,
-      type: base.type,
-      metadata: base.metadata,
-      function: base.function,
-    }
-  }
-
   private static getErrorMessage(error: unknown): string | null {
     if (typeof error === 'string') {
       return error
@@ -811,11 +793,41 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
     }
   }
 
-  static parseStreamingResponseChunk = (
+  /**
+   * Creates the chunk parser for one stream; call it once per request.
+   *
+   * Gemini sends every `functionCall` whole, and the calls of one reply can
+   * arrive spread over several chunks. Downstream merges tool call deltas by
+   * `index`, so each call needs an index unique across the whole stream — an
+   * index local to its chunk would make the first call of every chunk `0` and
+   * splice unrelated calls together. The parser therefore counts the calls it
+   * has already emitted.
+   */
+  static createStreamingChunkParser = (): ((
     chunk: GeminiStreamChunk,
     model: string,
     messageId: string,
-  ): LLMResponseStreaming => {
+  ) => LLMResponseStreaming) => {
+    let emittedToolCallCount = 0
+    return (chunk, model, messageId) => {
+      const toolCallIndexOffset = emittedToolCallCount
+      const parsed = GeminiProvider.parseStreamingResponseChunk(
+        chunk,
+        model,
+        messageId,
+        toolCallIndexOffset,
+      )
+      emittedToolCallCount += parsed.choices[0]?.delta.tool_calls?.length ?? 0
+      return parsed
+    }
+  }
+
+  private static parseStreamingResponseChunk(
+    chunk: GeminiStreamChunk,
+    model: string,
+    messageId: string,
+    toolCallIndexOffset: number,
+  ): LLMResponseStreaming {
     const parts = chunk.candidates?.[0]?.content?.parts ?? []
     const { contentText: contentPiece, reasoningText: reasoningPiece } =
       GeminiProvider.extractTextSegments(parts)
@@ -825,8 +837,14 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
 
     const toolCallDeltaRaw =
       functionCalls
-        ?.map((call, index) => GeminiProvider.mapFunctionCallDelta(call, index))
-        .filter((call): call is ToolCallDelta => call !== null) ?? []
+        ?.map((call) => GeminiProvider.mapFunctionCall(call))
+        .filter((call): call is ToolCall => call !== null)
+        .map(
+          (call, index): ToolCallDelta => ({
+            ...call,
+            index: toolCallIndexOffset + index,
+          }),
+        ) ?? []
     const toolCallDeltas =
       toolCallDeltaRaw.length > 0 ? toolCallDeltaRaw : undefined
 
@@ -1120,23 +1138,17 @@ export class GeminiProvider extends BaseLLMProvider<LLMProvider> {
   static prepareTools(
     request: LLMRequestNonStreaming | LLMRequestStreaming,
     model: ChatModel,
-    options?: LLMOptions,
   ): { tools: GeminiTool[]; toolConfig?: GeminiToolConfig } | undefined {
     const tools: GeminiTool[] = []
 
-    // Activation sources (OR-combined, dedup so each tool lands at most once):
-    //   1. Conversation override (chat input bar) → `options.geminiTools.*`
-    //   2. Model-level toggle (model settings)    → `builtinTools.gemini.*`
+    // Activated by the model-level toggle (model settings) →
+    // `builtinTools.gemini.*`.
     const modelLevelGemini =
       model.builtinToolProvider === 'gemini'
         ? model.builtinTools?.gemini
         : undefined
-    const useWebSearch =
-      (options?.geminiTools?.useWebSearch ?? false) ||
-      modelLevelGemini?.webSearch?.enabled === true
-    const useUrlContext =
-      (options?.geminiTools?.useUrlContext ?? false) ||
-      modelLevelGemini?.urlContext?.enabled === true
+    const useWebSearch = modelLevelGemini?.webSearch?.enabled === true
+    const useUrlContext = modelLevelGemini?.urlContext?.enabled === true
     if (useWebSearch) {
       tools.push({ googleSearch: {} })
     }

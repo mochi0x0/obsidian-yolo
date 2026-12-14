@@ -1,6 +1,5 @@
 import { v4 as uuidv4 } from 'uuid'
 
-import type { ChatMode } from '../../core/agent/chat-mode'
 import { isModuleChatMode } from '../../core/agent/chat-mode'
 import type {
   AgentConversationRunSummary,
@@ -16,6 +15,7 @@ import type {
   CliRuntimeScope,
 } from '../../core/cli-runtime'
 import type { ChatConversationCliSession } from '../../database/json/chat/types'
+import type { ConversationContentFields } from '../../hooks/useChatHistory'
 import type { YoloSettings } from '../../settings/schema/setting.types'
 import type {
   AssistantToolMessageGroup,
@@ -26,7 +26,6 @@ import type {
   ChatToolMessage,
   ChatUserMessage,
 } from '../../types/chat'
-import type { ConversationOverrideSettings } from '../../types/conversation-settings.types'
 import type { ContentPart } from '../../types/llm/request'
 import {
   type ReasoningLevel,
@@ -36,7 +35,6 @@ import { groupAssistantAndToolMessages } from '../../utils/chat/message-groups'
 import type { RequestContextBuilder } from '../../utils/chat/requestContextBuilder'
 import { stampUserMessageTimeContext } from '../../utils/prompt/timeContext'
 
-import { yoloPreferencePatch } from './chat-input/ChatModeSelect'
 import {
   buildAssistantErrorContinuation,
   buildRetrySubmissionMessages,
@@ -50,9 +48,14 @@ import {
   isCliConversationActive,
   submitCliComposerTurn,
 } from './cliChatIntegration'
-import type { SetStateActionLike } from './ConversationPreferencesController'
 import { ConversationPreferencesController } from './ConversationPreferencesController'
 import type { QueryProgressState } from './QueryProgress'
+
+/**
+ * 与 React `Dispatch<SetStateAction<T>>` 同构——setter 既能接受字面值，也能
+ * 接受 updater 函数。
+ */
+export type SetStateActionLike<T> = T | ((prev: T) => T)
 
 function resolveNext<T>(action: SetStateActionLike<T>, prev: T): T {
   return typeof action === 'function'
@@ -116,7 +119,6 @@ export type ChatSessionCliContext = {
   createOrTouchCliConversation: (
     id: string,
     cliSession: ChatConversationCliSession,
-    overrides: ConversationOverrideSettings | null | undefined,
   ) => Promise<void>
   generateConversationTitle: (
     id: string,
@@ -229,34 +231,15 @@ export type ChatSessionControllerDeps = {
   createOrUpdateConversation: (
     id: string,
     messages: ChatMessage[],
-    overrides: ConversationOverrideSettings | null | undefined,
-    conversationModelId: string | undefined,
-    messageModelMap: Record<string, string> | undefined,
-    activeBranchByUserMessageId: Record<string, string> | undefined,
-    reasoningLevel: string | undefined,
-    compaction: ChatConversationCompactionState | undefined,
-    assistantGroupBoundaryMessageIds: string[] | undefined,
+    fields?: ConversationContentFields,
   ) => Promise<void> | undefined
   createOrUpdateConversationImmediately: (
     id: string,
     messages: ChatMessage[],
-    overrides: ConversationOverrideSettings | null | undefined,
-    conversationModelId: string | undefined,
-    messageModelMap: Record<string, string> | undefined,
-    activeBranchByUserMessageId: Record<string, string> | undefined,
-    reasoningLevel: string | undefined,
-    compaction: ChatConversationCompactionState | undefined,
-    assistantGroupBoundaryMessageIds: string[] | undefined,
+    fields?: ConversationContentFields,
     options?: { touchUpdatedAt?: boolean },
   ) => Promise<void>
   updateConversationTitle: (id: string, title: string) => Promise<void>
-  /**
-   * `chatModeForSave` is an identity function today (see
-   * `chat-input/ChatModeSelect.tsx`) but is kept as an injected seam rather
-   * than inlined so every write-back call site stays greppable, matching the
-   * intent documented at its definition.
-   */
-  chatModeForSave: (mode: ChatMode) => ChatMode
 
   // === Submit/abort/compact/retry/recover/continue ===
 
@@ -275,6 +258,9 @@ export type ChatSessionControllerDeps = {
     options?: { onSettled?: () => void },
   ) => void
   abortConversationRun: (conversationId: string) => void
+  /** Stop — unlike the defensive run reset a new submission does — also
+   * ends the background subagents this conversation delegated (#647). */
+  abortConversationSubagents: (conversationId: string) => void
   compactConversation: (
     messages: ChatMessage[],
   ) => Promise<ChatConversationCompaction | null>
@@ -315,13 +301,6 @@ type Listener = () => void
  * module-chat-mode registry availability, and i18n all stay out of the
  * controller (see class doc). */
 export type BranchFromAssistantGroupPolicy = {
-  nextOverrides: ConversationOverrideSettings | null
-  nextChatMode: ChatMode
-  nextPersistedChatMode: ChatMode
-  nextYoloEnabled: boolean
-  conversationAssistantId: string
-  resolvedConversationModelId: string
-  resolvedReasoningLevel: ReasoningLevel
   branchTitle: string
 }
 
@@ -446,6 +425,14 @@ export class ChatSessionController {
     )
     if (!changed) return
     this.snapshot = { ...this.snapshot, ...partial }
+    // The conversation's preferences follow its identity at once, so a
+    // command issued right after a switch — a new chat with a chosen agent —
+    // acts on the conversation now shown, not on the one left behind.
+    if (partial.currentConversationId !== undefined) {
+      this.preferencesController.setActiveConversationId(
+        this.snapshot.currentConversationId,
+      )
+    }
     this.listeners.forEach((listener) => listener())
   }
 
@@ -629,42 +616,12 @@ export class ChatSessionController {
     assistantGroupBoundaryIdsOverride?: readonly string[],
   ): Promise<boolean> {
     const conversationId = this.snapshot.currentConversationId
-    const prefs = this.preferencesController.getSnapshot()
-    const effectiveOverrides = {
-      ...(prefs.conversationOverrides ?? {}),
-      chatMode: this.deps.chatModeForSave(prefs.persistedChatMode),
-      // `yoloEnabled` describes the trust profile of the mode being saved, so
-      // it is written back under that mode's own field and leaves the other
-      // mode's stored value alone.
-      ...yoloPreferencePatch(prefs.persistedChatMode, prefs.yoloEnabled),
-    }
-    const reasoningLevel =
-      this.preferencesController.conversationReasoningLevelRef.current.get(
-        conversationId,
-      ) ?? prefs.reasoningLevel
-
     return (async () => {
       try {
         await this.deps.createOrUpdateConversation(
           conversationId,
           messages,
-          effectiveOverrides,
-          prefs.conversationModelId,
-          this.serializeMessageModelMap(
-            messages,
-            this.snapshot.messageModelMap,
-          ),
-          this.serializeActiveBranchByUserMessageId(
-            messages,
-            this.snapshot.activeBranchByUserMessageId,
-          ),
-          reasoningLevel,
-          this.effectiveCompactionState(messages),
-          this.normalizeAssistantGroupBoundaryMessageIds(
-            messages,
-            assistantGroupBoundaryIdsOverride ??
-              this.snapshot.assistantGroupBoundaryMessageIds,
-          ),
+          this.contentFieldsFor(messages, assistantGroupBoundaryIdsOverride),
         )
         return true
       } catch (error) {
@@ -682,42 +639,12 @@ export class ChatSessionController {
     assistantGroupBoundaryIdsOverride?: readonly string[],
   ): Promise<boolean> {
     const conversationId = this.snapshot.currentConversationId
-    const prefs = this.preferencesController.getSnapshot()
-    const effectiveOverrides = {
-      ...(prefs.conversationOverrides ?? {}),
-      chatMode: this.deps.chatModeForSave(prefs.persistedChatMode),
-      // `yoloEnabled` describes the trust profile of the mode being saved, so
-      // it is written back under that mode's own field and leaves the other
-      // mode's stored value alone.
-      ...yoloPreferencePatch(prefs.persistedChatMode, prefs.yoloEnabled),
-    }
-    const reasoningLevel =
-      this.preferencesController.conversationReasoningLevelRef.current.get(
-        conversationId,
-      ) ?? prefs.reasoningLevel
-
     return (async () => {
       try {
         await this.deps.createOrUpdateConversationImmediately(
           conversationId,
           messages,
-          effectiveOverrides,
-          prefs.conversationModelId,
-          this.serializeMessageModelMap(
-            messages,
-            this.snapshot.messageModelMap,
-          ),
-          this.serializeActiveBranchByUserMessageId(
-            messages,
-            this.snapshot.activeBranchByUserMessageId,
-          ),
-          reasoningLevel,
-          this.effectiveCompactionState(messages),
-          this.normalizeAssistantGroupBoundaryMessageIds(
-            messages,
-            assistantGroupBoundaryIdsOverride ??
-              this.snapshot.assistantGroupBoundaryMessageIds,
-          ),
+          this.contentFieldsFor(messages, assistantGroupBoundaryIdsOverride),
         )
         return true
       } catch (error) {
@@ -725,6 +652,30 @@ export class ChatSessionController {
         return false
       }
     })()
+  }
+
+  /** What a save writes besides the messages, from the shown conversation. */
+  private contentFieldsFor(
+    messages: ChatMessage[],
+    assistantGroupBoundaryIdsOverride?: readonly string[],
+  ): ConversationContentFields {
+    return {
+      messageModelMap: this.serializeMessageModelMap(
+        messages,
+        this.snapshot.messageModelMap,
+      ),
+      activeBranchByUserMessageId: this.serializeActiveBranchByUserMessageId(
+        messages,
+        this.snapshot.activeBranchByUserMessageId,
+      ),
+      compaction: this.effectiveCompactionState(messages),
+      assistantGroupBoundaryMessageIds:
+        this.normalizeAssistantGroupBoundaryMessageIds(
+          messages,
+          assistantGroupBoundaryIdsOverride ??
+            this.snapshot.assistantGroupBoundaryMessageIds,
+        ),
+    }
   }
 
   /** Equivalent to the original `resolveReasoningLevelForMessages`
@@ -897,27 +848,21 @@ export class ChatSessionController {
       conversationId,
       compiledInputMessages,
       {
-        ...(prefs.conversationOverrides ?? {}),
-        chatMode: prefs.chatMode,
-        ...yoloPreferencePatch(prefs.chatMode, prefs.yoloEnabled),
+        messageModelMap: this.serializeMessageModelMap(
+          compiledInputMessages,
+          persistedMessageModelMap ?? messageModelMapAtSubmit,
+        ),
+        activeBranchByUserMessageId: this.serializeActiveBranchByUserMessageId(
+          compiledInputMessages,
+          activeBranchAtSubmit,
+        ),
+        compaction: compactionForSubmit,
+        assistantGroupBoundaryMessageIds:
+          this.normalizeAssistantGroupBoundaryMessageIds(
+            compiledInputMessages,
+            boundaryIdsAtSubmit,
+          ),
       },
-      prefs.conversationModelId,
-      this.serializeMessageModelMap(
-        compiledInputMessages,
-        persistedMessageModelMap ?? messageModelMapAtSubmit,
-      ),
-      this.serializeActiveBranchByUserMessageId(
-        compiledInputMessages,
-        activeBranchAtSubmit,
-      ),
-      this.preferencesController.conversationReasoningLevelRef.current.get(
-        conversationId,
-      ) ?? prefs.reasoningLevel,
-      compactionForSubmit,
-      this.normalizeAssistantGroupBoundaryMessageIds(
-        compiledInputMessages,
-        boundaryIdsAtSubmit,
-      ),
     )
     void this.deps.generateConversationTitle(
       conversationId,
@@ -992,20 +937,16 @@ export class ChatSessionController {
           },
         })
         const historyConversationId = cliContext.cliConversationId ?? uuidv4()
-        await cliContext.createOrTouchCliConversation(
-          historyConversationId,
-          {
-            runtimeId: result.sessionRef.runtimeId,
-            nativeSessionId: result.sessionRef.nativeSessionId,
-            ...(result.sessionRef.sessionPathHint
-              ? { sessionPathHint: result.sessionRef.sessionPathHint }
-              : {}),
-            ...(result.sessionRef.profileId
-              ? { profileId: result.sessionRef.profileId }
-              : {}),
-          },
-          this.preferencesController.getSnapshot().conversationOverrides,
-        )
+        await cliContext.createOrTouchCliConversation(historyConversationId, {
+          runtimeId: result.sessionRef.runtimeId,
+          nativeSessionId: result.sessionRef.nativeSessionId,
+          ...(result.sessionRef.sessionPathHint
+            ? { sessionPathHint: result.sessionRef.sessionPathHint }
+            : {}),
+          ...(result.sessionRef.profileId
+            ? { profileId: result.sessionRef.profileId }
+            : {}),
+        })
         if (cliContext.cliConversationId === null && cliContext.isMounted()) {
           cliContext.setCliConversationId(historyConversationId)
         }
@@ -1377,15 +1318,8 @@ export class ChatSessionController {
     )
     const branchedCompactionState = this.effectiveCompactionState(nextMessages)
 
-    this.preferencesController.switchConversation(newConversationId, {
-      conversationOverrides: policy.nextOverrides,
-      chatMode: policy.nextChatMode,
-      persistedChatMode: policy.nextPersistedChatMode,
-      yoloEnabled: policy.nextYoloEnabled,
-      conversationAssistantId: policy.conversationAssistantId,
-      conversationModelId: policy.resolvedConversationModelId,
-      reasoningLevel: policy.resolvedReasoningLevel,
-    })
+    const resolvedReasoningLevel =
+      this.preferencesController.forkConversation(newConversationId)
 
     this.commit({
       currentConversationId: newConversationId,
@@ -1419,22 +1353,19 @@ export class ChatSessionController {
           newConversationId,
           nextMessages,
           {
-            ...(policy.nextOverrides ?? {}),
-            chatMode: this.deps.chatModeForSave(policy.nextPersistedChatMode),
-            ...yoloPreferencePatch(
-              policy.nextPersistedChatMode,
-              policy.nextYoloEnabled,
+            messageModelMap: this.serializeMessageModelMap(
+              nextMessages,
+              nextMessageModelMap,
             ),
+            activeBranchByUserMessageId:
+              this.serializeActiveBranchByUserMessageId(
+                nextMessages,
+                nextActiveBranchByUserMessageId,
+              ),
+            compaction: branchedCompactionState,
+            assistantGroupBoundaryMessageIds:
+              nextAssistantGroupBoundaryMessageIds,
           },
-          policy.resolvedConversationModelId,
-          this.serializeMessageModelMap(nextMessages, nextMessageModelMap),
-          this.serializeActiveBranchByUserMessageId(
-            nextMessages,
-            nextActiveBranchByUserMessageId,
-          ),
-          policy.resolvedReasoningLevel,
-          branchedCompactionState,
-          nextAssistantGroupBoundaryMessageIds,
         )
         await this.deps.updateConversationTitle(
           newConversationId,
@@ -1449,7 +1380,7 @@ export class ChatSessionController {
 
     return {
       newConversationId,
-      resolvedReasoningLevel: policy.resolvedReasoningLevel,
+      resolvedReasoningLevel,
       persisted,
     }
   }
@@ -1560,7 +1491,9 @@ export class ChatSessionController {
         )
       return { kind: 'cli_cancelling', settled }
     }
-    this.deps.abortConversationRun(this.snapshot.currentConversationId)
+    const conversationId = this.snapshot.currentConversationId
+    this.deps.abortConversationRun(conversationId)
+    this.deps.abortConversationSubagents(conversationId)
     return { kind: 'yolo_aborted' }
   }
 
@@ -1601,7 +1534,6 @@ export class ChatSessionController {
     // conversation while the await is in flight.
     const conversationId = this.snapshot.currentConversationId
     const compactionHistoryAtStart = this.effectiveCompactionState(messages)
-    const prefs = this.preferencesController.getSnapshot()
     const messageModelMapAtStart = this.snapshot.messageModelMap
     const activeBranchAtStart = this.snapshot.activeBranchByUserMessageId
     const boundaryIdsAtStart = this.snapshot.assistantGroupBoundaryMessageIds
@@ -1632,33 +1564,26 @@ export class ChatSessionController {
           nextCompactionHistory,
         )
 
-      // Intentionally mirrors the original hook behavior exactly: raw `chatMode`
-      // here, not `chatModeForSave(persistedChatMode)` like `persist()` uses
-      // — an existing discrepancy carried over unchanged, not something
-      // introduced by this move.
-      const effectiveOverrides = {
-        ...(prefs.conversationOverrides ?? {}),
-        chatMode: prefs.chatMode,
-        ...yoloPreferencePatch(prefs.chatMode, prefs.yoloEnabled),
-      }
       await this.deps.createOrUpdateConversationImmediately(
         conversationId,
         messages,
-        effectiveOverrides,
-        prefs.conversationModelId,
-        this.serializeMessageModelMap(messages, messageModelMapAtStart),
-        this.serializeActiveBranchByUserMessageId(
-          messages,
-          activeBranchAtStart,
-        ),
-        this.preferencesController.conversationReasoningLevelRef.current.get(
-          conversationId,
-        ) ?? prefs.reasoningLevel,
-        nextCompactionHistory,
-        this.normalizeAssistantGroupBoundaryMessageIds(
-          messages,
-          boundaryIdsAtStart,
-        ),
+        {
+          messageModelMap: this.serializeMessageModelMap(
+            messages,
+            messageModelMapAtStart,
+          ),
+          activeBranchByUserMessageId:
+            this.serializeActiveBranchByUserMessageId(
+              messages,
+              activeBranchAtStart,
+            ),
+          compaction: nextCompactionHistory,
+          assistantGroupBoundaryMessageIds:
+            this.normalizeAssistantGroupBoundaryMessageIds(
+              messages,
+              boundaryIdsAtStart,
+            ),
+        },
       )
       return { kind: 'compacted' }
     } catch (error) {

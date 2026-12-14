@@ -25,11 +25,11 @@ import type {
   ChatModeSelectOptionValue,
   ChatModeSelectValue,
   ModuleChatModeId,
-  PersistedChatMode,
   ToolChatMode,
 } from '../../../core/agent/chat-mode'
 import {
   CHAT_MODES,
+  isChatMode,
   isModuleChatMode,
   isToolChatMode,
 } from '../../../core/agent/chat-mode'
@@ -63,12 +63,6 @@ export const isYoloModeActive = (
   yoloEnabled: boolean,
 ): boolean => showYoloControl && isToolChatMode(mode) && yoloEnabled
 
-export const isChatMode = (value: string): value is ChatMode =>
-  value === 'ask' ||
-  value === 'agent' ||
-  value === 'max' ||
-  isModuleChatMode(value)
-
 export const isChatModeSelectValue = (
   value: string,
 ): value is ChatModeSelectValue => isChatMode(value) || value === 'plan'
@@ -79,34 +73,6 @@ export const isChatModeSelectOptionValue = (
   isChatModeSelectValue(value) || value === 'continue'
 
 /**
- * Normalizes a persisted chat mode value (conversation override, seeded
- * settings default): historical aliases are folded first, then a built-in
- * value or a *fully format-valid* module mode id passes through unchanged —
- * this does NOT check registry availability, so it stays usable without a
- * registry snapshot (e.g. seeding React state on first render). Anything
- * else falls back to `fallback`. Use `resolveEffectiveChatMode` to further
- * resolve a persisted value against the live registry before running it.
- */
-export const normalizePersistedChatMode = (
-  raw: string | null | undefined,
-  fallback: ChatMode,
-): ChatMode => {
-  if (raw === 'chat') {
-    return 'ask'
-  }
-  // Legacy value: `agent-full` used to encode "agent + auto-approval". The
-  // capability is just Agent now; the YOLO bit is recovered via
-  // `normalizeYoloEnabled`.
-  if (raw === 'agent-full') {
-    return 'agent'
-  }
-  if (raw && isChatMode(raw)) {
-    return raw
-  }
-  return fallback
-}
-
-/**
  * Resolves a persisted chat mode to the value that should actually run:
  * `'max'` opened on mobile downgrades to `'agent'` (the mode's tools are
  * desktop-only); unregistered or unavailable (e.g. the owning module was
@@ -114,8 +80,8 @@ export const normalizePersistedChatMode = (
  * else (built-in values, and module ids that are registered + available)
  * passes through unchanged.
  *
- * This is the ONLY place that downgrades a persisted value — call sites must
- * never persist the result back (see `chatModeForSave`). That is what lets a
+ * This is the ONLY place that downgrades a persisted value — the result is
+ * derived when read and never stored back. That is what lets a
  * vault synced between a desktop and a phone keep running Max on the desktop
  * while the phone silently reads the same conversation as Agent.
  */
@@ -137,71 +103,6 @@ export const resolveEffectiveChatMode = (
     : 'agent'
 }
 
-/**
- * The only sanctioned way to read the chat mode that belongs in a persisted
- * conversation (override, new-conversation default, branch copy, every
- * per-message save). Callers MUST pass the session's tracked
- * `persistedChatMode`, never a runtime-downgraded effective value — a
- * disabled module must never permanently overwrite a session's chat mode.
- * Kept as a named seam (not inlined) so every write-back call site is
- * greppable and self-documents intent.
- */
-export const chatModeForSave = (
-  persistedChatMode: ChatMode,
-): PersistedChatMode => persistedChatMode
-
-/**
- * Recover the orthogonal YOLO flag, including from the legacy `agent-full`
- * value that conflated mode and auto-approval.
- */
-export const normalizeYoloEnabled = (
-  rawMode: string | null | undefined,
-  rawYolo: boolean | null | undefined,
-  fallback = false,
-): boolean => {
-  if (rawMode === 'agent-full') {
-    return true
-  }
-  if (typeof rawYolo === 'boolean') {
-    return rawYolo
-  }
-  return fallback
-}
-
-/**
- * A trust profile belongs to one mode, so the persisted YOLO flag is stored
- * per mode. Ask and Plan have no profile of their own and keep reading and
- * writing Agent's, exactly as they did when it was the only one.
- *
- * The key names a field that both `ConversationOverrideSettings` and
- * `settings.chatOptions` carry, so one lookup serves the per-conversation
- * override and the global default alike.
- */
-export type YoloPreferenceKey = 'agentYoloEnabled' | 'maxYoloEnabled'
-
-export const yoloPreferenceKeyForMode = (
-  mode: ChatModeSelectOptionValue,
-): YoloPreferenceKey => (mode === 'max' ? 'maxYoloEnabled' : 'agentYoloEnabled')
-
-/** Anything carrying the per-mode YOLO fields: overrides or `chatOptions`. */
-export type YoloPreferenceSource = {
-  agentYoloEnabled?: boolean | null
-  maxYoloEnabled?: boolean | null
-}
-
-/** Reads the YOLO flag `mode` owns out of an overrides / chatOptions record. */
-export const readYoloPreference = (
-  source: YoloPreferenceSource | null | undefined,
-  mode: ChatModeSelectOptionValue,
-): boolean | null | undefined => source?.[yoloPreferenceKeyForMode(mode)]
-
-/** The overrides / chatOptions patch that stores `enabled` for `mode`. */
-export const yoloPreferencePatch = (
-  mode: ChatModeSelectOptionValue,
-  enabled: boolean,
-): { agentYoloEnabled: boolean } | { maxYoloEnabled: boolean } =>
-  mode === 'max' ? { maxYoloEnabled: enabled } : { agentYoloEnabled: enabled }
-
 export const isAgentChatMode = (mode: ChatModeSelectOptionValue): boolean =>
   mode === 'agent'
 
@@ -213,31 +114,6 @@ export const isAgentChatMode = (mode: ChatModeSelectOptionValue): boolean =>
  * (Quick Ask and the CLI runtimes have no Max).
  */
 export type YoloByMode = Readonly<Partial<Record<ToolChatMode, boolean>>>
-
-/**
- * The per-mode switch states the selector renders.
- *
- * The mode currently running takes its value from `activeYoloEnabled` — the
- * same boolean the runtime reads for `bypassToolApproval` — so a card and the
- * trigger badge can never disagree with what tool calls actually do. The
- * other mode is resolved from the stored preference chain the runtime itself
- * would consult on entering it (conversation override first, global default
- * second), rather than from a second copy of the state.
- */
-export const resolveYoloByMode = (
-  mode: ChatModeSelectOptionValue,
-  activeYoloEnabled: boolean,
-  conversationOverrides: YoloPreferenceSource | null | undefined,
-  chatOptions: YoloPreferenceSource | null | undefined,
-): YoloByMode => {
-  const resolve = (candidate: ToolChatMode): boolean =>
-    candidate === mode
-      ? activeYoloEnabled
-      : (readYoloPreference(conversationOverrides, candidate) ??
-        readYoloPreference(chatOptions, candidate) ??
-        false)
-  return { agent: resolve('agent'), max: resolve('max') }
-}
 
 /**
  * Narrows a chat mode down to what the mention menu's mode switcher
@@ -605,7 +481,7 @@ export const ChatModeSelect = forwardRef<
           }}
         >
           <div
-            className="yolo-model-select-list yolo-chat-mode-select-list"
+            className="yolo-model-select-list yolo-chat-mode-select-list yolo-scrollbar-autohide"
             role="menu"
             onKeyDown={handleListKeyDown}
           >

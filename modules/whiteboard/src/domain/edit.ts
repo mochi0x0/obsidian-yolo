@@ -47,7 +47,8 @@ import type {
   TextNode,
 } from './fileFormat'
 import { isNodeSide } from './fileFormat'
-import { groupRectForNodes } from './groups'
+import { carryGroupMembers, createGroup, fitGroups } from './groups'
+import { fileNodeKind } from './naming'
 import {
   addEdge,
   addNode,
@@ -130,6 +131,11 @@ export type ConnectOp = Readonly<{
   color?: string
   fromSide?: string
   toSide?: string
+  /** The page of a PDF card that end is on (fileFormat.ts's `fromPage`/
+   * `toPage`): drawn to that page when the PDF is spread out, to its card
+   * when it is not. Absent, the end is on the whole document. */
+  fromPage?: number
+  toPage?: number
 }>
 
 export type GroupOp = Readonly<{
@@ -206,7 +212,8 @@ export function applyBoardEdit(
     next = applyArranges(next, edit.arrange ?? [], context)
     return {
       ok: true,
-      board: next,
+      // Frames follow what they hold, whatever moved them.
+      board: fitGroups(next),
       createdCardIds,
       createdEdgeIds,
       createdGroupIds,
@@ -332,6 +339,14 @@ function applyUpdates(board: Board, ops: readonly UpdateOp[]): Board {
   for (const [index, op] of ops.entries()) {
     const where = `update[${index}]`
     const node = next.nodes.find((candidate) => candidate.id === op.id)
+    if (node?.type === 'group' && hasGeometry(op)) {
+      next = updateGroupGeometry(next, node, geometryPatch(op, where))
+      next = updateNode(next, op.id, {
+        ...colorField(op.color, `${where}.color`),
+        ...textPatch(node, op, where),
+      })
+      continue
+    }
     if (node) {
       next = updateNode(next, op.id, {
         ...geometryPatch(op, where),
@@ -384,6 +399,37 @@ function textPatch(
   }
 }
 
+/**
+ * A group's frame is where its cards are, so a new position moves them — the
+ * whole group goes there — and a new size is a size the frame keeps
+ * (`GroupNode.bounds`) from its new top-left corner, never less than its
+ * cards take up.
+ */
+function updateGroupGeometry(
+  board: Board,
+  group: GroupNode,
+  patch: { x?: number; y?: number; w?: number; h?: number },
+): Board {
+  const x = patch.x ?? group.x
+  const y = patch.y ?? group.y
+  const dx = x - group.x
+  const dy = y - group.y
+  let next = board
+  if (dx !== 0 || dy !== 0) {
+    next = setNodePositions(
+      next,
+      carryGroupMembers(next.nodes, new Map([[group.id, { x, y }]])),
+    )
+  }
+  const bounds =
+    patch.w !== undefined || patch.h !== undefined
+      ? { x, y, w: patch.w ?? group.w, h: patch.h ?? group.h }
+      : group.bounds
+        ? { ...group.bounds, x: group.bounds.x + dx, y: group.bounds.y + dy }
+        : undefined
+  return bounds ? updateNode(next, group.id, { bounds }) : next
+}
+
 function hasGeometry(op: UpdateOp): boolean {
   return (
     op.x !== undefined ||
@@ -414,9 +460,17 @@ function applyConnects(
   const ids: EdgeId[] = []
   for (const [index, op] of ops.entries()) {
     const where = `connect[${index}]`
-    requireNode(next, op.from, `${where}.from`)
-    requireNode(next, op.to, `${where}.to`)
-    if (op.from === op.to) fail(`${where}: a card cannot connect to itself.`)
+    const from = requireNode(next, op.from, `${where}.from`)
+    const to = requireNode(next, op.to, `${where}.to`)
+    const fromPage = edgePage(from, op.fromPage, `${where}.fromPage`)
+    const toPage = edgePage(to, op.toPage, `${where}.toPage`)
+    // Two pages of one PDF are two places; the same card twice is not.
+    if (
+      op.from === op.to &&
+      (fromPage === undefined || toPage === undefined || fromPage === toPage)
+    ) {
+      fail(`${where}: a card cannot connect to itself.`)
+    }
     const id = context.newEdgeId(next)
     next = addEdge(next, {
       id,
@@ -432,6 +486,8 @@ function applyConnects(
       ...(op.toSide !== undefined
         ? { toSide: requireSide(op.toSide, `${where}.toSide`) }
         : {}),
+      ...(fromPage !== undefined ? { fromPage } : {}),
+      ...(toPage !== undefined ? { toPage } : {}),
       ...(op.label !== undefined ? { label: op.label } : {}),
       ...colorField(op.color, `${where}.color`),
       extra: {},
@@ -451,23 +507,21 @@ function applyGroups(
   for (const [index, op] of ops.entries()) {
     const where = `group[${index}]`
     if (op.ids.length === 0) fail(`${where}: give at least one card to group.`)
-    const members = op.ids.map((id) => requireNode(next, id, `${where}.ids`))
-    const rect = groupRectForNodes(members)
-    if (!rect) fail(`${where}: give at least one card to group.`)
-    const group: GroupNode = {
-      id: context.newNodeId(next),
-      type: 'group',
-      x: Math.round(rect.x),
-      y: Math.round(rect.y),
-      w: Math.round(rect.w),
-      h: Math.round(rect.h),
-      ...(op.label !== undefined ? { label: op.label } : {}),
-      extra: {},
-    }
-    // Prepended rather than appended: a group is a frame drawn *behind* its
-    // members, and paint order is node order.
-    next = { ...next, nodes: [group, ...next.nodes] }
-    ids.push(group.id)
+    for (const id of op.ids) requireNode(next, id, `${where}.ids`)
+    const id = context.newNodeId(next)
+    const grouped = createGroup(
+      next,
+      {
+        id,
+        type: 'group',
+        ...(op.label !== undefined ? { label: op.label } : {}),
+        extra: {},
+      },
+      op.ids,
+    )
+    if (!grouped) fail(`${where}: give at least one card to group.`)
+    next = grouped
+    ids.push(id)
   }
   return { board: next, ids }
 }
@@ -506,6 +560,31 @@ function requireNode(board: Board, id: NodeId, where: string): BoardNode {
   const node = board.nodes.find((candidate) => candidate.id === id)
   if (!node) fail(`${where}: no card with id "${id}".`)
   return node
+}
+
+/**
+ * A connection end's page, checked: only a PDF card has pages, counted from
+ * 1 — and no more than it has, where the board knows how many that is (its
+ * spread has been laid out). One that has never been spread out is taken at
+ * its word; a page past its end would be drawn to its title.
+ */
+function edgePage(
+  node: BoardNode,
+  page: number | undefined,
+  where: string,
+): number | undefined {
+  if (page === undefined) return undefined
+  if (node.type !== 'file' || fileNodeKind(node.file) !== 'pdf') {
+    fail(`${where}: only a PDF card has pages.`)
+  }
+  if (!Number.isInteger(page) || page < 1) {
+    fail(`${where}: a page is a whole number from 1 (got ${String(page)}).`)
+  }
+  const count = node.spread?.pages.length
+  if (count !== undefined && page > count) {
+    fail(`${where}: ${node.file} has ${count} pages (got ${page}).`)
+  }
+  return page
 }
 
 function requireSide(value: string, where: string): NodeSide {

@@ -402,7 +402,12 @@ async function buildModule({
   const entryPath = path.join(artifactDir, 'entry.js')
   await rm(artifactDir, { recursive: true, force: true })
   await mkdir(artifactDir, { recursive: true })
-  const inlineWorkers = await buildInlineWorkers(id, sourceDir, workers)
+  const inlineWorkers = await buildInlineWorkers(
+    id,
+    sourceDir,
+    workers,
+    options.development,
+  )
   const entryResult = await esbuild.build({
     entryPoints: [path.join(sourceDir, 'index.tsx')],
     outfile: entryPath,
@@ -413,6 +418,25 @@ async function buildModule({
     supported: { 'template-literal': false },
     minify: true,
     sourcemap: false,
+    // Code behind `process.env.NODE_ENV === 'development'` is the dev
+    // vault's alone: a release build drops it as dead.
+    define: {
+      'process.env.NODE_ENV': JSON.stringify(
+        options.development ? 'development' : 'production',
+      ),
+      // Each worker's source by its hash: what a module keeps of a worker's
+      // results is told apart by the code that made them.
+      'process.env.YOLO_WORKER_HASHES': JSON.stringify(
+        JSON.stringify(
+          Object.fromEntries(
+            inlineWorkers.map(({ name, source }) => [
+              name,
+              createHash('sha256').update(source).digest('hex').slice(0, 16),
+            ]),
+          ),
+        ),
+      ),
+    },
     plugins: [sharedRuntimePlugin],
     legalComments: 'none',
     metafile: true,
@@ -505,7 +529,7 @@ async function buildModule({
   }
 }
 
-async function buildInlineWorkers(moduleId, sourceDir, workers) {
+async function buildInlineWorkers(moduleId, sourceDir, workers, development) {
   if (!workers || typeof workers !== 'object' || Array.isArray(workers)) {
     throw new Error(`Invalid worker declarations for module: ${moduleId}`)
   }
@@ -525,9 +549,13 @@ async function buildInlineWorkers(moduleId, sourceDir, workers) {
         write: false,
         format: 'iife',
         platform: 'browser',
+        // A worker has no document: packages that ship a DOM build for
+        // browsers and another for workers resolve to the worker's.
+        conditions: ['worker'],
         target: 'es2020',
         external: nodeBuiltins,
-        minify: true,
+        // The dev watcher's keeps its names, for a profile to be read.
+        minify: !development,
         legalComments: 'none',
         metafile: true,
         logLevel: 'silent',
@@ -590,6 +618,11 @@ function parseOptions(args) {
   const options = {}
   for (let index = 0; index < args.length; index += 1) {
     const option = args[index]
+    // The dev watcher's build: development-only code is kept in it.
+    if (option === '--development') {
+      options.development = true
+      continue
+    }
     if (
       option !== '--module' &&
       option !== '--output-dir' &&

@@ -9,7 +9,13 @@
 // again whenever one of them changes, and sends each edit back to the files
 // it touched.
 
-import type { Board, FileNode, NodeId } from '../../domain/fileFormat'
+import type {
+  Board,
+  BoardNode,
+  FileNode,
+  NodeId,
+} from '../../domain/fileFormat'
+import { fileShape } from '../../domain/groupFold'
 import {
   type BoardChanges,
   type Composition,
@@ -17,7 +23,6 @@ import {
   changesBetween,
   composeBoard,
 } from '../../domain/portals'
-import { collapseBoard } from '../../domain/spread'
 import type {
   BoardDocument,
   BoardDocumentOwner,
@@ -83,6 +88,14 @@ export class BoardSources {
 
   get ownDocument(): BoardDocument | null {
     return this.own
+  }
+
+  /** A node as `file` — the own file or one behind a portal — has it now,
+   * in that file's own terms. */
+  nodeIn(file: string, id: NodeId): BoardNode | undefined {
+    const document =
+      file === this.deps.ownPath() ? this.own : this.documentBehind(file)
+    return document?.board?.nodes.find((node) => node.id === id)
   }
 
   /** Whether a portal on the board is waiting for its board to be read. */
@@ -230,7 +243,7 @@ export class BoardSources {
   /** What saving the own file writes. */
   ownFileBoard(board: Board): Board | null {
     const own = this.ownBoardWith(board)
-    return own ? collapseBoard(own) : null
+    return own ? fileShape(own) : null
   }
 
   dispose(): void {

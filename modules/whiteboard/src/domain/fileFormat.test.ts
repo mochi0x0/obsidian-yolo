@@ -153,6 +153,136 @@ describe('parseBoard / serializeBoard', () => {
     expect(board.edges[0].toSide).toBeUndefined()
   })
 
+  describe('group membership', () => {
+    const parse = (nodes: unknown[]) =>
+      requireOk(parseBoard(JSON.stringify({ version: 1, nodes })))
+    const group = (board: Board, id: string) => {
+      const node = board.nodes.find((candidate) => candidate.id === id)
+      if (node?.type !== 'group') throw new Error(`no group ${id}`)
+      return node
+    }
+
+    it('reads an old group: its rectangle as bounds, what is wholly in it as members', () => {
+      const board = parse([
+        { id: 'g', type: 'group', x: 0, y: 0, w: 500, h: 500 },
+        { id: 'in', type: 'text', x: 10, y: 10, w: 100, h: 100, text: '' },
+        { id: 'half', type: 'text', x: 450, y: 10, w: 100, h: 100, text: '' },
+        { id: 'out', type: 'text', x: 900, y: 0, w: 100, h: 100, text: '' },
+      ])
+      expect(group(board, 'g')).toMatchObject({
+        x: 0,
+        y: 0,
+        w: 500,
+        h: 500,
+        members: ['in'],
+        bounds: { x: 0, y: 0, w: 500, h: 500 },
+      })
+    })
+
+    it('gives a node inside nested old frames to the innermost', () => {
+      const board = parse([
+        { id: 'outer', type: 'group', x: 0, y: 0, w: 1000, h: 1000 },
+        { id: 'inner', type: 'group', x: 10, y: 10, w: 300, h: 300 },
+        { id: 'deep', type: 'text', x: 20, y: 20, w: 50, h: 50, text: '' },
+        { id: 'loose', type: 'text', x: 600, y: 600, w: 50, h: 50, text: '' },
+      ])
+      expect(group(board, 'outer').members).toEqual(['inner', 'loose'])
+      expect(group(board, 'inner').members).toEqual(['deep'])
+    })
+
+    it('does not let two old frames of one size hold each other', () => {
+      const board = parse([
+        { id: 'a', type: 'group', x: 0, y: 0, w: 100, h: 100 },
+        { id: 'b', type: 'group', x: 0, y: 0, w: 100, h: 100 },
+      ])
+      expect(group(board, 'a').members).toEqual(['b'])
+      expect(group(board, 'b').members).toEqual([])
+    })
+
+    it('judges an open spread in an old frame by its title', () => {
+      const board = parse([
+        { id: 'g', type: 'group', x: 0, y: 0, w: 500, h: 100 },
+        {
+          id: 'p',
+          type: 'file',
+          file: 'a.pdf',
+          x: 2000,
+          y: 2000,
+          w: 400,
+          h: 500,
+          spread: {
+            open: true,
+            title: [10, 10, 400, 39],
+            pages: [[2000, 2000, 400, 500]],
+          },
+        },
+      ])
+      expect(group(board, 'g').members).toEqual(['p'])
+    })
+
+    it('keeps recorded members as written, dropping what cannot be', () => {
+      const board = parse([
+        {
+          id: 'g',
+          type: 'group',
+          x: 0,
+          y: 0,
+          w: 10,
+          h: 10,
+          members: ['far', 'gone', 'g', 'far'],
+        },
+        {
+          id: 'h',
+          type: 'group',
+          x: 0,
+          y: 0,
+          w: 10,
+          h: 10,
+          members: ['far', 'g'],
+        },
+        { id: 'far', type: 'text', x: 5000, y: 0, w: 10, h: 10, text: '' },
+      ])
+      expect(group(board, 'g').members).toEqual(['far'])
+      // A node is in one group at most, and no group holds its holder.
+      expect(group(board, 'h').members).toEqual(['g'])
+      expect(group(board, 'g')).not.toHaveProperty('bounds')
+    })
+
+    it('drops a membership that would make a group hold itself', () => {
+      const board = parse([
+        { id: 'a', type: 'group', x: 0, y: 0, w: 10, h: 10, members: ['b'] },
+        { id: 'b', type: 'group', x: 0, y: 0, w: 10, h: 10, members: ['a'] },
+      ])
+      expect(group(board, 'a').members).toEqual(['b'])
+      expect(group(board, 'b').members).toEqual([])
+    })
+
+    it('round-trips members and bounds, leaving out a member no longer there', () => {
+      const board = parse([
+        {
+          id: 'g',
+          type: 'group',
+          x: 0,
+          y: 0,
+          w: 600,
+          h: 400,
+          members: ['a'],
+          bounds: [0, 0, 600, 400],
+        },
+        { id: 'a', type: 'text', x: 10, y: 10, w: 10, h: 10, text: '' },
+      ])
+      expect(requireOk(parseBoard(serializeBoard(board)))).toEqual(board)
+      const without = {
+        ...board,
+        nodes: board.nodes.filter((n) => n.id !== 'a'),
+      }
+      expect(JSON.parse(serializeBoard(without)).nodes[0]).toMatchObject({
+        members: [],
+        bounds: [0, 0, 600, 400],
+      })
+    })
+  })
+
   it('accepts a group node with no label', () => {
     const raw = JSON.stringify({
       version: 1,
@@ -351,6 +481,72 @@ describe('parseBoard / serializeBoard', () => {
       const board = requireOk(parseBoard(raw))
       expect(board.nodes[0].extra).toEqual({ startPage: 4 })
       expect(JSON.parse(serializeBoard(board)).nodes[0].startPage).toBe(4)
+    })
+  })
+
+  describe('page memory', () => {
+    const htmlNode = (extra: Record<string, unknown>): string =>
+      JSON.stringify({
+        version: 1,
+        nodes: [
+          {
+            id: 'h1',
+            type: 'file',
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            file: 'pages/demo.html',
+            ...extra,
+          },
+        ],
+      })
+
+    it('round-trips an HTML card scroll and storage as known fields', () => {
+      // `__proto__` is a key a page may write like any other.
+      const raw = htmlNode({ startScroll: 0.4 }).replace(
+        '"startScroll"',
+        '"storage":{"count":"3","__proto__":"kept"},"startScroll"',
+      )
+      const board = requireOk(parseBoard(raw))
+      const node = board.nodes[0] as { startScroll?: number; storage?: object }
+      expect(node.startScroll).toBe(0.4)
+      expect(Object.entries(node.storage ?? {})).toEqual([
+        ['count', '3'],
+        ['__proto__', 'kept'],
+      ])
+      expect(board.nodes[0].extra).toEqual({})
+      const written = JSON.parse(serializeBoard(board)).nodes[0]
+      expect(written.startScroll).toBe(0.4)
+      expect(Object.entries(written.storage)).toEqual([
+        ['count', '3'],
+        ['__proto__', 'kept'],
+      ])
+    })
+
+    it('writes neither field for a page at its top with nothing stored', () => {
+      const written = JSON.parse(
+        serializeBoard(requireOk(parseBoard(htmlNode({})))),
+      ).nodes[0]
+      expect('startScroll' in written).toBe(false)
+      expect('storage' in written).toBe(false)
+    })
+
+    it('drops a scroll outside the page and storage values that are not strings', () => {
+      for (const value of [0, 1, 1.5, -0.2, 'half', null, NaN]) {
+        const board = requireOk(parseBoard(htmlNode({ startScroll: value })))
+        expect('startScroll' in board.nodes[0]).toBe(false)
+      }
+      const board = requireOk(
+        parseBoard(htmlNode({ storage: { a: '1', b: 2, c: null } })),
+      )
+      expect((board.nodes[0] as { storage?: object }).storage).toEqual({
+        a: '1',
+      })
+      for (const value of ['x', [], 3, { a: 1 }]) {
+        const dropped = requireOk(parseBoard(htmlNode({ storage: value })))
+        expect('storage' in dropped.nodes[0]).toBe(false)
+      }
     })
   })
 
@@ -629,6 +825,24 @@ describe('edge anchors', () => {
       quadPoints: pdfAnchor.quadPoints,
       quote: pdfAnchor.quote,
     })
+  })
+
+  it('round-trips a PDF anchor without text: a framed area', () => {
+    const area = { kind: 'pdf', page: 2, quadPoints: pdfAnchor.quadPoints }
+    const raw = boardWith({ fromPage: 2, fromAnchor: area })
+    const result = parseBoard(raw)
+    if (!result.ok) throw new Error('parse failed')
+    expect(result.board.edges[0].fromAnchor).toEqual(area)
+    const again = parseBoard(serializeBoard(result.board))
+    if (!again.ok) throw new Error('reparse failed')
+    expect(again.board.edges[0]).toEqual(result.board.edges[0])
+  })
+
+  it('drops a text anchor without its words', () => {
+    const raw = boardWith({ toAnchor: { kind: 'text', offset: 0 } })
+    const result = parseBoard(raw)
+    if (!result.ok) throw new Error('parse failed')
+    expect(result.board.edges[0].toAnchor).toBeUndefined()
   })
 })
 

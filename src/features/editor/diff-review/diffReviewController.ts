@@ -1,6 +1,6 @@
 import { Compartment, Prec, StateEffect } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
-import type { Editor, MarkdownView } from 'obsidian'
+import { type Editor, MarkdownView, type WorkspaceLeaf } from 'obsidian'
 
 import { InlineDiffReviewOverlay } from '../../../components/apply-view/InlineDiffReviewOverlay'
 import type { ApplyViewActions } from '../../../components/apply-view/types'
@@ -9,6 +9,13 @@ import type {
   ApplyViewCallbacks,
   ApplyViewState,
 } from '../../../types/apply-view.types'
+
+/** The review in progress, as far as anything outside the editor needs to
+ * know: which file, and which conversation's tool call is waiting on it. */
+export type ActiveDiffReview = {
+  filePath: string
+  conversationId?: string
+}
 
 type DiffReviewControllerDeps = {
   plugin: YoloPlugin
@@ -42,6 +49,9 @@ export class DiffReviewController {
   ]
 
   private activeView: EditorView | null = null
+  private activeMarkdownView: MarkdownView | null = null
+  private activeReview: ActiveDiffReview | null = null
+  private readonly activeReviewListeners = new Set<() => void>()
   private activeOverlay: { mount: () => void; destroy: () => void } | null =
     null
   private activeActions: ApplyViewActions | null = null
@@ -52,10 +62,41 @@ export class DiffReviewController {
     this.deps = deps
   }
 
-  openReview(state: ApplyViewState): boolean {
-    const markdownView = this.deps.getActiveMarkdownView()
-    if (!markdownView?.file) return false
-    return this.openReviewInView(markdownView, state)
+  /**
+   * Open the review in an editor showing `state.file`: the active tab if it
+   * shows the file, else any tab that does, else the file opened in the
+   * current tab. The review lives in CodeMirror, which a tab in reading view
+   * does not have, so that tab is switched to editing first — asking to apply
+   * an edit is asking to edit.
+   */
+  async openReviewForFile(state: ApplyViewState): Promise<boolean> {
+    const { workspace } = this.deps.plugin.app
+    const showsFile = (leaf: WorkspaceLeaf | null | undefined) =>
+      leaf?.view instanceof MarkdownView &&
+      leaf.view.file?.path === state.file.path
+
+    let leaf = this.deps.getActiveMarkdownView()?.leaf
+    if (!showsFile(leaf)) {
+      leaf = workspace.getLeavesOfType('markdown').find(showsFile)
+    }
+    if (!leaf) {
+      leaf = workspace.getLeaf(false)
+      await leaf.openFile(state.file, { active: true })
+    }
+
+    const viewState = leaf.getViewState()
+    if (viewState.state?.mode !== 'source') {
+      await leaf.setViewState({
+        ...viewState,
+        state: { ...viewState.state, mode: 'source' },
+      })
+    }
+    workspace.setActiveLeaf(leaf, { focus: true })
+
+    return (
+      leaf.view instanceof MarkdownView &&
+      this.openReviewInView(leaf.view, state)
+    )
   }
 
   openReviewInView(markdownView: MarkdownView, state: ApplyViewState): boolean {
@@ -66,6 +107,30 @@ export class DiffReviewController {
 
     this.startReview(markdownView, editorView, state)
     return true
+  }
+
+  getActiveReview = (): ActiveDiffReview | null => this.activeReview
+
+  subscribeActiveReview = (listener: () => void): (() => void) => {
+    this.activeReviewListeners.add(listener)
+    return () => {
+      this.activeReviewListeners.delete(listener)
+    }
+  }
+
+  /** Bring the review's editor to the front, on its current change. */
+  async revealActiveReview(): Promise<void> {
+    const markdownView = this.activeMarkdownView
+    if (!markdownView) return
+    const { workspace } = this.deps.plugin.app
+    await workspace.revealLeaf(markdownView.leaf)
+    workspace.setActiveLeaf(markdownView.leaf, { focus: true })
+    this.activeActions?.revealActive()
+  }
+
+  private setActiveReview(review: ActiveDiffReview | null): void {
+    this.activeReview = review
+    for (const listener of this.activeReviewListeners) listener()
   }
 
   closeReview(): void {
@@ -87,6 +152,8 @@ export class DiffReviewController {
       })
     }
     this.activeView = null
+    this.activeMarkdownView = null
+    this.setActiveReview(null)
   }
 
   destroy(): void {
@@ -114,6 +181,11 @@ export class DiffReviewController {
     })
 
     this.activeView = view
+    this.activeMarkdownView = markdownView
+    this.setActiveReview({
+      filePath: state.file.path,
+      conversationId: state.conversationId,
+    })
 
     const reviewState =
       state.reviewMode === 'selection-focus' &&
@@ -184,7 +256,14 @@ export class DiffReviewController {
   }
 
   private ensureExtension(view: EditorView): void {
-    if (this.extensionViews.has(view)) return
+    // Loading another note into the editor replaces its whole state, which
+    // drops this compartment, so membership alone does not mean it is there.
+    if (
+      this.extensionViews.has(view) &&
+      this.diffReviewCompartment.get(view.state) !== undefined
+    ) {
+      return
+    }
     view.dispatch({
       effects: StateEffect.appendConfig.of([this.diffReviewCompartment.of([])]),
     })

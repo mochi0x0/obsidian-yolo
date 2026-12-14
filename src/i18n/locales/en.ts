@@ -9,6 +9,7 @@ export const en: TranslationKeys = {
     openNewChatTab: 'Open new chat (new tab)',
     openNewChatSplit: 'Open new chat (right split)',
     openNewChatWindow: 'Open new chat (new window)',
+    openSparkle: 'Open Sparkle',
     openChatHistory: 'Open chat history',
     exportCurrentConversationToVault: 'Export current conversation to vault',
     addSelectionToChat: 'Add selection to chat',
@@ -59,100 +60,65 @@ export const en: TranslationKeys = {
   },
 
   sidebar: {
-    tabs: {
-      chat: 'Chat',
-      agent: 'Agent',
-      composer: 'Sparkle',
-    },
     runtimeSelector: {
-      modeAccessibleLabel: 'Chat mode',
-      chatLabel: 'Agent',
-      cliLabel: 'CLI',
-      chatDescription: 'Built-in YOLO chat',
-      cliDescription: 'Use CLI for tasks',
-      accessibleLabel: 'CLI provider: {runtime}',
-      menuLabel: 'CLI provider',
       claudeCodeLabel: 'Claude Code',
       claudeCodeShortLabel: 'CC',
       codexLabel: 'Codex',
+      codexShortLabel: 'Cx',
       hermesLabel: 'Hermes',
+      hermesShortLabel: 'He',
       piLabel: 'Pi',
+      piShortLabel: 'Pi',
       ompLabel: 'omp',
-      variantToggleHint:
-        'Switch between {base} and {variant} — changing channel starts a new session',
+      ompShortLabel: 'Om',
       grokLabel: 'Grok',
+      grokShortLabel: 'Gk',
       codebuddyLabel: 'CodeBuddy',
       codebuddyShortLabel: 'CB',
+      antigravityLabel: 'Antigravity',
+      antigravityShortLabel: 'AG',
+      opencodeLabel: 'OpenCode',
+      opencodeShortLabel: 'OC',
     },
     chatList: {
-      searchPlaceholder: 'Search conversations',
       empty: 'No conversations',
       noTaskConversations: 'No task conversations',
-      historySections: 'Conversation categories',
-      myConversations: 'My conversations',
       taskConversations: 'Task conversations',
       taskConversationSources: 'Task conversation sources',
       allSources: 'All',
       externalAgent: 'External Agent',
-      current: 'Current',
       pinConversation: 'Pin',
       unpinConversation: 'Unpin',
       retryTitle: 'Retry title',
       archived: 'Archived',
       hideArchived: 'Hide archived',
+      dropToPin: 'Drop here to pin',
       exportConversation: 'Export conversation to vault',
       exportShort: 'Export',
       moreActions: 'More actions',
       confirmDelete: 'Click again to delete',
-      openHistory: 'Chat history',
-      legend: {
-        navigate: 'Navigate',
-        open: 'Open',
-        delete: 'Delete',
-        pin: 'Pin',
-        rename: 'Rename',
+      groups: {
+        pinned: 'Pinned',
+        conversations: 'Chats',
+        today: 'Today',
+        yesterday: 'Yesterday',
+        week: 'Previous 7 days',
+        month: 'Previous 30 days',
+        older: 'Older',
       },
+    },
+    chatSidebar: {
+      title: 'YOLO',
+      search: 'Search conversations',
+      closeSearch: 'Close search',
+      open: 'Open sidebar',
+      close: 'Close sidebar',
+      collapse: 'Collapse sidebar',
+      expand: 'Expand sidebar',
     },
     chat: {
       exportSuccess: 'Exported chat to {path}',
       exportError: 'Could not export conversation',
-    },
-    composer: {
-      title: 'Sparkle',
-      subtitle:
-        'Configure continuation parameters and context before generating.',
-      backToChat: 'Back to chat',
-      modelSectionTitle: 'Model',
-      contextSectionTitle: 'Context sources',
-      ragToggle: 'Enable retrieval with embeddings',
-      ragToggleDesc:
-        'Fetch similar notes via embeddings before generating new text.',
-      sections: {
-        modelWithPrompt: {
-          title: 'Model & prompt',
-        },
-        model: {
-          title: 'Model selection',
-          desc: 'Choose which model powers these tasks.',
-        },
-        parameters: {
-          title: 'Parameters',
-          desc: 'Adjust parameters for the model used in this view.',
-        },
-        context: {
-          title: 'Context management',
-          desc: 'Prioritize the content sources referenced when this view runs.',
-        },
-      },
-      continuationPrompt: 'Continuation system prompt',
-      maxContinuationChars: 'Max continuation characters',
-      referenceRulesPlaceholder:
-        'Select folders whose content should be fully injected.',
-      knowledgeBaseTitle: 'Knowledge base',
-      knowledgeBasePlaceholder:
-        'Select folders or files used as the retrieval scope (leave empty for all).',
-      knowledgeBaseHint:
-        'Enable embedding search to limit the retrieval scope.',
     },
   },
 
@@ -206,9 +172,12 @@ export const en: TranslationKeys = {
       defaultChatModel: 'Default chat model',
       defaultChatModelDesc:
         'Choose the model you want to use for sidebar chat.',
+      autoTitle: 'Enable automatic conversation naming',
+      autoTitleDesc:
+        'Have a model title each conversation from its first message. When off, conversations stay untitled until you rename them.',
       chatTitleModel: 'Conversation title model',
       chatTitleModelDesc:
-        'Choose the model used for automatic conversation naming.',
+        'Choose the model used for automatic conversation naming. Following the default model uses the default chat model.',
       streamFallbackRecovery: 'Enable automatic recovery',
       streamFallbackRecoveryDesc:
         'When the streaming primary request times out or fails, retry once with a non-streaming fallback.',
@@ -359,6 +328,20 @@ export const en: TranslationKeys = {
           impact:
             'Turning this off disables the Claude Code agent and models that use the Claude Code login.',
         },
+        mathjaxEngine: {
+          name: 'Math engine',
+          description:
+            'Lays out formulas so whiteboard cards with math are drawn like the rest of the board.',
+          impact:
+            'Turning this off keeps whiteboard cards with math in the slower note view.',
+        },
+        visualEngine: {
+          name: 'Visual engine',
+          description:
+            'Renders the interactive charts, simulations and sketches the assistant draws in chat.',
+          impact:
+            'Turning this off shows those visuals as unavailable in chat.',
+        },
         statuses: {
           missing: 'Waiting to install',
           downloading: 'Downloading',
@@ -468,6 +451,9 @@ export const en: TranslationKeys = {
       chatFontScale: 'Chat UI scale',
       chatFontScaleDesc:
         'Adjust the overall scale of the chat interface (default 100%).',
+      showResponseInfo: 'Show reply stats',
+      showResponseInfoDesc:
+        'Show token usage, generation speed, and duration under each reply.',
     },
     assistants: {
       editAssistant: 'Edit assistant',
@@ -740,6 +726,12 @@ export const en: TranslationKeys = {
       codebuddyCliPathName: 'CodeBuddy CLI path',
       codebuddyCliPathDesc:
         'Custom path to the codebuddy executable — paste the output of "which codebuddy" ("where codebuddy" on Windows). Leave empty to auto-detect. Stored on this device only.',
+      antigravityCliPathName: 'Antigravity CLI path',
+      antigravityCliPathDesc:
+        'Custom path to the agy executable — paste the output of "which agy" ("where agy" on Windows). Leave empty to auto-detect. Stored on this device only.',
+      opencodeCliPathName: 'OpenCode CLI path',
+      opencodeCliPathDesc:
+        'Custom path to the opencode executable — paste the output of "which opencode" ("where opencode" on Windows). Leave empty to auto-detect. Stored on this device only.',
       cliPathMissing:
         'This path does not exist on this device; auto-detection will be used instead.',
       autoContextCompactionBlockTitle: 'Context compaction',
@@ -1460,8 +1452,7 @@ export const en: TranslationKeys = {
       desc: 'Configure MCP servers to manage custom tool capabilities',
       warning:
         'When using tools, the tool response is passed to the language model; if the tool result contains a large amount of content, this can significantly increase model usage and associated costs, so please be mindful when enabling or using tools that may return long outputs.',
-      notSupportedOnMobile:
-        'Custom tools (MCP) are not supported on mobile devices',
+      desktopOnly: 'Desktop only',
       mcpServers: 'MCP servers',
       addServer: 'Add custom tool server (MCP)',
       serverName: 'Server name',
@@ -1703,11 +1694,11 @@ export const en: TranslationKeys = {
       pluginUpdateModeAutoDesc:
         'New versions are downloaded and installed automatically, then shown with their release notes. Only YOLO reloads, not Obsidian, and it waits for running AI tasks to finish.',
       pluginUpdateModeAutoDescUnavailable:
-        'Modules update automatically. The core cannot install itself on this device, so new versions are still announced with a link to community plugins.',
+        "Modules update automatically. The core can't install itself on this device, and YOLO isn't in Obsidian's Community directory, so use BRAT to keep the core updated.",
       pluginUpdateModeNotifyDesc:
         'New versions are announced and downloaded in the background, ready to install when you confirm.',
       pluginUpdateModeOffDesc:
-        'Nothing is announced or downloaded. Update by hand in community plugins or Settings → Modules.',
+        "New versions aren't announced. Update modules by hand in Settings → Modules, and update the core with BRAT or a manual download.",
       exportConfig: 'Export settings',
       exportConfigDesc:
         'Export current plugin settings to a JSON file for use in other vaults.',
@@ -1833,6 +1824,83 @@ export const en: TranslationKeys = {
   },
 
   chat: {
+    agentPicker: {
+      search: 'Search agents',
+      yoloGroup: 'YOLO',
+      cliGroup: 'CLI',
+      pin: 'Pin {name} to the sidebar',
+      unpin: 'Unpin {name}',
+      unpinShort: 'Unpin',
+      pinLimit: 'Up to {count} pinned agents — unpin one first',
+      profileCount: '{count} profiles',
+      newChatWith: 'New chat with {name}',
+      newChatWithAgent: 'New chat with an agent',
+    },
+    projects: {
+      section: 'Projects',
+      newTitle: 'New project',
+      editTitle: 'Project settings',
+      name: 'Name',
+      namePlaceholder: 'e.g. Thesis',
+      appearance: 'Icon',
+      workspace: 'Workspace',
+      defaultAgent: 'Default agent',
+      followCurrentAgent: 'Current agent',
+      clearDefaultAgent: 'Use the current agent',
+      instructions: 'Project instructions',
+      deleteTitle: 'Delete project',
+      deleteMessage: 'Its conversations are kept and move back to Recent.',
+      create: 'Create project',
+      noConversations: 'No conversations yet',
+      moveToProject: 'Move to project',
+      removeFromProject: 'Remove from project',
+      wholeVault: 'Whole vault',
+      memory: 'Project memory',
+      running: 'Running',
+      waiting: 'Waiting for you',
+      showMore: 'Show {count} more',
+      showLess: 'Show less',
+      excluded: 'Excluded',
+      accessibleFiles: '{matched} / {total} files accessible',
+      editAppearance: 'Change icon and color',
+      appearanceIcon: 'Icon',
+      appearanceColor: 'Color',
+      customColor: 'Custom color',
+      colors: {
+        blue: 'Blue',
+        violet: 'Violet',
+        teal: 'Teal',
+        green: 'Green',
+        amber: 'Amber',
+        terracotta: 'Terracotta',
+        rose: 'Rose',
+        slate: 'Slate',
+      },
+      noDefaultAgent: 'Not set',
+      instructionsExists:
+        'Exists · every conversation in this project reads it, with ![[note]] embeds in full',
+      instructionsEmpty: 'No project instructions yet',
+      instructionsCreateAt: 'Creates {path}',
+      instructionsCreate: 'Create',
+      instructionsNeedFolder:
+        'The workspace is the whole vault — pick a folder first to create one there',
+      open: 'Open',
+      justNow: 'just now',
+      conversationCount: '{count} conversations',
+      runningCount: '{count} running',
+      more: 'More',
+      conversations: 'Conversations',
+      select: 'Select',
+      selectedCount: '{count} selected',
+      confirmDeleteSelected: 'Click again to delete {count}',
+      noConversationsHint:
+        'Conversations you start here belong to this project.',
+      openInObsidian: 'Open in Obsidian',
+      memoryCount: '{count} entries',
+      memoryEmpty:
+        'Agents record durable facts about this project here as you work.',
+      viewMemory: 'View and manage',
+    },
     ribbonMenu: {
       openInSidebar: 'Open in sidebar',
       openInTab: 'Open in tab',
@@ -1855,8 +1923,6 @@ export const en: TranslationKeys = {
       breakdownBarAriaLabel: 'Context breakdown',
       usageBarAriaLabel: 'Context usage',
       tokensSuffix: 'Tokens',
-      localEstimateCaption:
-        'Local estimate — may differ from server-side billing.',
       unknownMaxHint:
         'Set context window tokens in model settings to show usage percentage.',
       error: 'Estimation failed',
@@ -1893,7 +1959,6 @@ export const en: TranslationKeys = {
     newChat: 'New chat',
     untitledConversation: 'New chat',
     paneTitle: {
-      renameAriaLabel: 'Click to rename conversation',
       editingAriaLabel: 'Editing conversation title',
     },
     paneMenu: {
@@ -1907,6 +1972,14 @@ export const en: TranslationKeys = {
       title: 'Message navigator',
       itemAriaLabel: 'Jump to message {index}: {label}',
       emptyMessage: 'Empty message',
+    },
+    visual: {
+      waiting: 'The visual appears when the reply is complete',
+      incomplete: 'This visual was not finished',
+      loading: 'Preparing the visual…',
+      failed: 'The visual could not be shown',
+      frameTitle: 'Interactive visual',
+      viewSource: 'View source',
     },
     mermaidControls: {
       open: 'Open diagram viewer',
@@ -1977,6 +2050,7 @@ export const en: TranslationKeys = {
     regenerate: 'Regenerate',
     reasoning: 'Reasoning',
     reasonedFor: 'Thought for {{seconds}}s',
+    autoRetrying: 'Provider busy, retrying ({attempt}/{max})...',
     annotations: 'Annotations',
     vaultSources: 'Vault sources ({count})',
     pdfReferenceNoPreview: '(PDF: click the title to open the page)',
@@ -2056,9 +2130,6 @@ export const en: TranslationKeys = {
       sessionFallbackDividerDescription:
         'The original agent "{profile}" is unavailable, so this conversation switched to default — earlier messages are not in its memory.',
       sessionFallbackUnknownProfile: 'previous',
-    },
-    hermesProfileSelector: {
-      accessibleLabel: 'Hermes profile: {profile}',
     },
     cliControls: {
       defaultModel: '{provider} default model',
@@ -2145,8 +2216,6 @@ export const en: TranslationKeys = {
         'Wait for the current reply to finish before compacting context.',
       waitingApproval:
         'Resolve the current pending tool approval before compacting context.',
-      autoFailed:
-        'Automatic context compaction failed. Sending with the previous context.',
     },
     todoPanel: {
       summaryPlanning: '{count} tasks pending',
@@ -2280,6 +2349,8 @@ export const en: TranslationKeys = {
         mcp: 'The MCP server could not be reached. Check whether it is running.',
         stream:
           'The response stream was interrupted. Check your network stability or retry.',
+        timeout:
+          'The model did not respond within the request timeout. For a long context or a slow local model, raise the primary request timeout in settings.',
         network:
           'Could not reach the server. Check your network or proxy settings.',
         proxy:
@@ -2357,6 +2428,8 @@ export const en: TranslationKeys = {
       allow: 'Allow',
       reject: 'Reject',
       abort: 'Abort',
+      awaitingReview: 'Waiting for you to review these changes in the editor',
+      goToReview: 'Go to review',
       alwaysAllowThisTool: 'Always allow this tool',
       allowForThisChat: 'Allow for this chat',
       outsideVaultNotice: 'This path is outside the vault: {path}',
@@ -2433,18 +2506,6 @@ export const en: TranslationKeys = {
         rejectAll: 'Reject all',
         viewDetails: 'View parameters',
       },
-    },
-    conversationSettings: {
-      openAria: 'Conversation settings',
-      chatMemory: 'Chat memory',
-      maxContext: 'Maximum context',
-      sampling: 'Sampling parameters',
-      temperature: 'Temperature',
-      topP: 'Top p',
-      streaming: 'Streaming',
-      geminiTools: 'Gemini tools',
-      webSearch: 'Web search',
-      urlContext: 'URL context',
     },
     notification: {
       approvalTitle: 'YOLO needs your confirmation',
@@ -2563,12 +2624,11 @@ export const en: TranslationKeys = {
     revertedChange: 'Reverted this change',
     mergedBoth: 'Merged both',
     undo: 'Undo',
+    openReviewFailed: 'Could not open the target file to review the changes.',
   },
 
   quickAsk: {
     selectAssistant: 'Select an assistant',
-    noAssistant: 'No assistant',
-    noAssistantDescription: 'Use default system prompt',
     navigationHint: 'Use ↑/↓ to navigate, enter to select, esc to cancel',
     inputPlaceholder: 'Ask a question...',
     continuePlaceholder:
@@ -2597,9 +2657,9 @@ export const en: TranslationKeys = {
   },
 
   sparkle: {
+    title: 'Sparkle',
     settings: {
       open: 'Sparkle settings',
-      back: 'Back',
     },
     similarNotes: {
       title: 'Similar notes',
@@ -2841,7 +2901,7 @@ export const en: TranslationKeys = {
     downloadFailed: 'Download failed',
     installFailed: 'Install failed',
     viewOnGitHub: 'View on GitHub',
-    updateInCommunityPlugins: 'Update in community plugins',
+    openInstallGuide: 'How to update',
     manualInstallOnGitHub: "Can't update? Install manually from GitHub",
     modulesFollowedCore: '{modules} updated along with YOLO',
     updatesAvailable: '{count} updates available',

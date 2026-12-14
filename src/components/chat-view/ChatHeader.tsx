@@ -1,375 +1,294 @@
-import { ArrowLeft, Download, History, Plus, Settings } from 'lucide-react'
-import type {
-  Dispatch,
-  MutableRefObject,
-  RefObject,
-  SetStateAction,
-} from 'react'
-import { useEffect, useRef } from 'react'
+import { ChevronDown, MoreHorizontal, PanelLeft, Plus } from 'lucide-react'
+import { Platform } from 'obsidian'
+import { useLayoutEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 import { useLanguage } from '../../contexts/language-context'
-import type { ChatMode } from '../../core/agent/chat-mode'
-import { isModuleChatMode } from '../../core/agent/chat-mode'
-import type { AgentConversationRunSummary } from '../../core/agent/service'
-import {
-  type ChatRuntimeId,
-  type CliRuntimeId,
-  type CliRuntimeScope,
-  RUNTIME_CAPABILITIES,
-  isCliRuntime,
-} from '../../core/cli-runtime'
-import type {
-  ChatConversationCliSession,
-  ChatConversationMetadata,
-} from '../../database/json/chat/types'
-import type {
-  ChatConversationCompactionState,
-  ChatMessage,
-} from '../../types/chat'
-import type { ConversationOverrideSettings } from '../../types/conversation-settings.types'
-import type { MentionableBlockData } from '../../types/mentionable'
+import type { CliRuntimeScope } from '../../core/cli-runtime'
+import type { ChatProject } from '../../types/project.types'
+import { getNodeWindow } from '../../utils/dom/window-context'
+import { ObsidianIcon } from '../common/ObsidianIcon'
 
-import { AssistantSelector } from './AssistantSelector'
-import { ChatListDropdown } from './ChatListDropdown'
-import { HermesProfileSelector } from './HermesProfileSelector'
-import { RuntimeSelector } from './RuntimeSelector'
-import type { SparkleView } from './sparkle/SparklePanel'
-import ViewToggle from './ViewToggle'
+import { AgentPicker, useAgentDisplay } from './agent-picker/AgentPicker'
+import type { AgentRef } from './agent-picker/agentRef'
+import ContextUsagePopover, {
+  type ChatContextUsage,
+} from './ContextUsagePopover'
+import { PROJECT_ICONS, projectColorStyle } from './projects/projectAppearance'
+import { TitleEditor } from './TitleEditor'
 
-const WORKSPACE_WIDE_HEADER_MIN_WIDTH = 1200
+/**
+ * ChatView 在 Obsidian 原生视图标题栏里留出的两个挂载点：标题区（放面包屑）
+ * 和按钮区（放在原生 ⋯ 前面）。
+ */
+export type NativeHeaderSlots = {
+  header: HTMLElement
+  title: HTMLElement
+  actions: HTMLElement
+}
+
+/**
+ * 原生标题栏此刻是否显示着：放在 Obsidian 侧栏里、或用户关了「显示标签页
+ * 标题栏」时它是 display: none，高度为 0。移动端的标题栏另有导航职责，
+ * 不往里放东西。
+ */
+function useNativeHeaderShown(slots: NativeHeaderSlots | undefined): boolean {
+  const [shown, setShown] = useState(false)
+  useLayoutEffect(() => {
+    if (!slots || Platform.isMobile) {
+      setShown(false)
+      return
+    }
+    const { header } = slots
+    const update = () => {
+      setShown(header.isConnected && header.getBoundingClientRect().height > 0)
+    }
+    update()
+    const observer = new (getNodeWindow(header).ResizeObserver)(update)
+    observer.observe(header)
+    return () => observer.disconnect()
+  }, [slots])
+  return shown
+}
 
 export type ChatHeaderProps = {
   isSidebarPlacement: boolean
-  activeView: 'chat' | 'composer'
-  onChangeView?: (view: 'chat' | 'composer') => void
-  sparkleView: SparkleView
-  onChangeSparkleView: (view: SparkleView) => void
-  activeRuntimeId: ChatRuntimeId
-  handleRuntimeChange: (runtimeId: ChatRuntimeId) => void
-  lastCliRuntimeIdRef: MutableRefObject<CliRuntimeId>
-  cliRuntimeAvailable: boolean
+  /** 原生标题栏的挂载点；显示着就把面包屑和按钮放进去，否则自己画一条栏 */
+  nativeHeader?: NativeHeaderSlots
+  /** 当前对话正在和谁对话 */
+  currentAgent: AgentRef
+  /** 在头部换 Agent：切换当前对话的 Agent，不开新对话 */
+  onSwitchAgent: (ref: AgentRef) => void
+  /** CLI 运行时可用时才传，选择器据此列出 CLI Agent */
   cliRuntimeScope: CliRuntimeScope | undefined
-  /** Gates the assistant selector — hidden while a module chat mode is active. */
-  chatMode: ChatMode
-
-  // workspace-wide header 测量：containerRef 由 Chat.tsx 持有（同一节点也
-  // 服务于其他用途），这里只读取 .current 做宽度测量；isWorkspaceWideHeader
-  // 的状态同样归属 Chat.tsx（containerClassName/containerStyle 也要用），
-  // 经 setter 直传的方式在此组件内更新。
-  containerRef: RefObject<HTMLDivElement | null>
-  isWorkspaceWideHeader: boolean
-  setIsWorkspaceWideHeader: Dispatch<SetStateAction<boolean>>
-  setWorkspaceWideHeaderHeight: Dispatch<SetStateAction<number>>
-
-  conversationAssistantId: string
-  handleConversationAssistantSelect: (assistantId: string) => void
-  /** `undefined` means the default Hermes profile. Ignored by non-Hermes runtimes. */
-  hermesProfileId: string | undefined
-  handleHermesProfileSelect: (profileId: string | undefined) => void
-  handleNewChat: (selectedBlock?: MentionableBlockData) => void
-  handleExportChatToVault: (conversationId: string) => void
-  currentConversationId: string
-  chatList: ChatConversationMetadata[]
-  activeHistoryConversationId: string
-  runSummariesByConversationId: Map<string, AgentConversationRunSummary>
-  handleLoadConversation: (conversationId: string) => Promise<void>
-  getConversationById: (id: string) => Promise<{
-    messages: ChatMessage[]
-    overrides: ConversationOverrideSettings | null | undefined
-    assistantId?: string
-    conversationModelId?: string
-    messageModelMap?: Record<string, string>
-    activeBranchByUserMessageId?: Record<string, string>
-    assistantGroupBoundaryMessageIds?: string[]
-    reasoningLevel?: string
-    compaction?: ChatConversationCompactionState
-    cliSession?: ChatConversationCliSession
-  } | null>
+  /** 当前对话实际使用的模型名，跟在 Agent 名后面；未知时不显示 */
+  modelLabel: string | null
+  /** 项目主页把 Agent 选择器放在输入框右上角，顶部栏就不再放 */
+  showAgentSwitcher: boolean
+  /** 对话标题；还没落盘的新对话是「新对话」 */
+  title: string
+  /** 已落盘的对话才能改名：点标题进入原地编辑 */
+  canRename: boolean
+  /** 编辑态由 Chat 持有，面板菜单的「重命名」也能把标题切进编辑 */
+  renaming: boolean
+  onRenamingChange: (renaming: boolean) => void
+  onRename: (title: string) => Promise<void>
+  /** 对话所属项目，面包屑据此多出「项目 /」一段，点它回项目主页 */
+  project: ChatProject | null
+  onOpenProject: (project: ChatProject) => void
+  /** ⋯：弹出和标签页右键同一份的对话菜单；不传就不显示 */
+  onOpenMenu?: (anchor: HTMLElement) => void
+  contextUsage: ChatContextUsage | undefined
+  handleNewChat: () => void
   /**
-   * issue #567：删除会话后的清理（CLI overlay 移除）+ 会话切换逻辑
-   * 下沉到 Chat.tsx 单一实现，供本组件与 `ChatRef.deleteCurrentConversation`
-   * 共用，取代原先直接内联在 `onDelete` 里的那段逻辑。
+   * 侧边栏处于抽屉形态时，头部最左侧给一个开抽屉的按钮；常驻列和窄轨各自
+   * 带展开 / 收起按钮，不需要它。
    */
-  deleteConversationWithCleanup: (conversationId: string) => Promise<void>
-  updateConversationTitle: (id: string, title: string) => Promise<void>
-  syncCliConversationTitle: (conversationId: string, title: string) => void
-  toggleConversationPinned: (id: string) => Promise<void>
-  generateConversationTitle: (
-    id: string,
-    messages: ChatMessage[],
-    options?: {
-      force?: boolean
-    },
-  ) => Promise<string | null>
-  /** 见 `ChatListDropdown` 的 `openHandleRef` 文档注释。 */
-  historyOpenHandleRef: MutableRefObject<(() => void) | null>
+  onOpenSidebar?: () => void
 }
 
+/**
+ * 对话页的顶部栏：左边是面包屑（所属项目 / 对话标题），右边是正在对话的
+ * Agent、上下文占用和新对话。原生视图标题栏显示着时，这两部分分别挂进它的
+ * 标题区和按钮区，⋯ 用原生的；没有原生标题栏时（Obsidian 侧栏、用户关了
+ * 标题栏、移动端）自己画一条，带上 ⋯。布局见 chat/topbar.css。
+ */
 export function ChatHeader({
   isSidebarPlacement,
-  activeView,
-  onChangeView,
-  sparkleView,
-  onChangeSparkleView,
-  activeRuntimeId,
-  handleRuntimeChange,
-  lastCliRuntimeIdRef,
-  cliRuntimeAvailable,
+  nativeHeader,
+  currentAgent,
+  onSwitchAgent,
   cliRuntimeScope,
-  chatMode,
-  containerRef,
-  isWorkspaceWideHeader,
-  setIsWorkspaceWideHeader,
-  setWorkspaceWideHeaderHeight,
-  conversationAssistantId,
-  handleConversationAssistantSelect,
-  hermesProfileId,
-  handleHermesProfileSelect,
+  modelLabel,
+  showAgentSwitcher,
+  title,
+  canRename,
+  renaming,
+  onRenamingChange,
+  onRename,
+  project,
+  onOpenProject,
+  onOpenMenu,
+  contextUsage,
   handleNewChat,
-  handleExportChatToVault,
-  currentConversationId,
-  chatList,
-  activeHistoryConversationId,
-  runSummariesByConversationId,
-  handleLoadConversation,
-  getConversationById,
-  deleteConversationWithCleanup,
-  updateConversationTitle,
-  syncCliConversationTitle,
-  toggleConversationPinned,
-  generateConversationTitle,
-  historyOpenHandleRef,
+  onOpenSidebar,
 }: ChatHeaderProps) {
   const { t } = useLanguage()
-  const headerRef = useRef<HTMLDivElement | null>(null)
+  const nativeShown = useNativeHeaderShown(nativeHeader)
 
-  useEffect(() => {
-    if (isSidebarPlacement) {
-      setIsWorkspaceWideHeader(false)
-      return
-    }
+  const crumb = (
+    <>
+      {onOpenSidebar ? (
+        <button
+          type="button"
+          className="clickable-icon yolo-chat-topbar-icon"
+          aria-label={t('sidebar.chatSidebar.open', 'Open sidebar')}
+          onClick={onOpenSidebar}
+        >
+          <PanelLeft size={16} />
+        </button>
+      ) : null}
+      <div className="yolo-chat-topbar-crumb">
+        {project ? (
+          <>
+            <button
+              type="button"
+              className="yolo-chat-topbar-project"
+              style={projectColorStyle(project.color)}
+              onClick={() => onOpenProject(project)}
+            >
+              <span className="yolo-chat-topbar-project-icon">
+                <ObsidianIcon name={project.icon ?? PROJECT_ICONS[0]} />
+              </span>
+              <span className="yolo-chat-topbar-project-name">
+                {project.name}
+              </span>
+            </button>
+            <span className="yolo-chat-topbar-sep" aria-hidden="true">
+              /
+            </span>
+          </>
+        ) : null}
+        {renaming && canRename ? (
+          <TitleEditor
+            title={title}
+            className="yolo-chat-topbar-title-input"
+            ariaLabel={t(
+              'chat.paneTitle.editingAriaLabel',
+              'Editing conversation title',
+            )}
+            onDone={(nextTitle) => {
+              onRenamingChange(false)
+              if (nextTitle) void onRename(nextTitle)
+            }}
+          />
+        ) : canRename ? (
+          <button
+            type="button"
+            className="yolo-chat-topbar-title is-editable"
+            onClick={() => onRenamingChange(true)}
+          >
+            {title}
+          </button>
+        ) : (
+          <span className="yolo-chat-topbar-title">{title}</span>
+        )}
+      </div>
+    </>
+  )
 
-    const element = containerRef.current
-    if (!element) return
+  const actions = (
+    <>
+      {showAgentSwitcher ? (
+        <AgentSwitcher
+          currentAgent={currentAgent}
+          onSwitchAgent={onSwitchAgent}
+          cliRuntimeScope={cliRuntimeScope}
+          modelLabel={modelLabel}
+          className="yolo-chat-topbar-agent"
+        />
+      ) : null}
+      {contextUsage ? (
+        <ContextUsagePopover
+          promptTokens={contextUsage.promptTokens}
+          maxContextTokens={contextUsage.maxContextTokens}
+          cacheHitRate={contextUsage.cacheHitRate}
+          label={contextUsage.label}
+          buildInputs={contextUsage.buildBreakdownInputs}
+          categories={contextUsage.categories}
+        />
+      ) : null}
+      <button
+        type="button"
+        className="clickable-icon yolo-chat-topbar-icon"
+        aria-label={t('chat.newChat', 'New chat')}
+        onClick={() => handleNewChat()}
+      >
+        <Plus size={16} />
+      </button>
+    </>
+  )
 
-    const updateIsWideHeader = (width: number) => {
-      setIsWorkspaceWideHeader(width >= WORKSPACE_WIDE_HEADER_MIN_WIDTH)
-    }
-
-    updateIsWideHeader(element.getBoundingClientRect().width)
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      const entry = entries[0]
-      if (!entry) return
-      updateIsWideHeader(entry.contentRect.width)
-    })
-
-    resizeObserver.observe(element)
-
-    return () => {
-      resizeObserver.disconnect()
-    }
-  }, [isSidebarPlacement])
-
-  useEffect(() => {
-    if (isSidebarPlacement || !isWorkspaceWideHeader) {
-      setWorkspaceWideHeaderHeight(0)
-      return
-    }
-
-    const element = headerRef.current
-    if (!element) return
-
-    const updateHeaderHeight = (height: number) => {
-      setWorkspaceWideHeaderHeight(Math.ceil(height))
-    }
-
-    updateHeaderHeight(element.getBoundingClientRect().height)
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      const entry = entries[0]
-      if (!entry) return
-      updateHeaderHeight(entry.contentRect.height)
-    })
-
-    resizeObserver.observe(element)
-
-    return () => {
-      resizeObserver.disconnect()
-    }
-  }, [isSidebarPlacement, isWorkspaceWideHeader])
+  if (nativeHeader && nativeShown) {
+    return (
+      <>
+        {createPortal(crumb, nativeHeader.title)}
+        {createPortal(actions, nativeHeader.actions)}
+      </>
+    )
+  }
 
   return (
     <div
-      ref={headerRef}
-      className={`yolo-chat-header${
-        isSidebarPlacement ? '' : ' yolo-chat-header--workspace'
+      className={`yolo-chat-topbar${
+        isSidebarPlacement ? ' yolo-chat-topbar--compact' : ''
       }`}
     >
-      <div className="yolo-chat-header-left">
-        {onChangeView ? (
-          <ViewToggle
-            activeView={activeView}
-            onChangeView={onChangeView}
-            activeChatSurface={activeRuntimeId === 'yolo' ? 'chat' : 'cli'}
-            onChangeChatSurface={(surface) => {
-              handleRuntimeChange(
-                surface === 'chat' ? 'yolo' : lastCliRuntimeIdRef.current,
-              )
-            }}
-            showCliMode={cliRuntimeAvailable && cliRuntimeScope !== undefined}
-            showComposer={isSidebarPlacement}
-          />
-        ) : (
-          <h1 className="yolo-chat-header-title">
-            {t('sidebar.tabs.chat', 'Chat')}
-          </h1>
-        )}
-        {activeView === 'chat' && isCliRuntime(activeRuntimeId) ? (
-          <RuntimeSelector
-            currentRuntimeId={activeRuntimeId}
-            onRuntimeChange={handleRuntimeChange}
-          />
-        ) : null}
-      </div>
-      {activeView === 'chat' && (
-        <div className="yolo-chat-header-right">
-          {RUNTIME_CAPABILITIES[activeRuntimeId].hasAssistants &&
-          !isModuleChatMode(chatMode) ? (
-            <AssistantSelector
-              currentAssistantId={conversationAssistantId}
-              triggerClassName={
-                !isSidebarPlacement && isWorkspaceWideHeader
-                  ? 'yolo-assistant-selector-button--workspace-floating'
-                  : undefined
-              }
-              contentClassName={
-                !isSidebarPlacement && isWorkspaceWideHeader
-                  ? 'yolo-assistant-selector-content--workspace-floating'
-                  : undefined
-              }
-              onAssistantChange={(assistant) => {
-                handleConversationAssistantSelect(assistant.id)
-              }}
-            />
-          ) : null}
-          {activeRuntimeId === 'hermes' &&
-          !isModuleChatMode(chatMode) &&
-          cliRuntimeScope ? (
-            <HermesProfileSelector
-              cliRuntimeScope={cliRuntimeScope}
-              currentProfileId={hermesProfileId}
-              onProfileChange={handleHermesProfileSelect}
-            />
-          ) : null}
-          <div className="yolo-chat-header-buttons">
-            <button
-              type="button"
-              onClick={() => handleNewChat()}
-              className="clickable-icon"
-              aria-label={t('chat.newChat', 'New chat')}
-            >
-              <Plus size={18} />
-            </button>
-            {RUNTIME_CAPABILITIES[activeRuntimeId].supportsVaultExport ? (
-              <button
-                type="button"
-                onClick={() => handleExportChatToVault(currentConversationId)}
-                className="clickable-icon"
-                aria-label={t(
-                  'sidebar.chatList.exportConversation',
-                  'Export conversation to vault',
-                )}
-              >
-                <Download size={18} />
-              </button>
-            ) : null}
-            <ChatListDropdown
-              chatList={chatList}
-              currentConversationId={activeHistoryConversationId}
-              runSummariesByConversationId={runSummariesByConversationId}
-              openHandleRef={historyOpenHandleRef}
-              onSelect={(conversationId) => {
-                if (conversationId === activeHistoryConversationId) return
-                void handleLoadConversation(conversationId)
-              }}
-              onDelete={(conversationId) => {
-                void deleteConversationWithCleanup(conversationId)
-              }}
-              onUpdateTitle={async (conversationId, newTitle) => {
-                await updateConversationTitle(conversationId, newTitle)
-                syncCliConversationTitle(conversationId, newTitle)
-              }}
-              onTogglePinned={(conversationId) => {
-                void toggleConversationPinned(conversationId)
-              }}
-              onRetryTitle={async (conversationId) => {
-                const conversation = await getConversationById(conversationId)
-                if (!conversation) {
-                  console.error(
-                    'Failed to retry conversation title generation: conversation not found',
-                    {
-                      conversationId,
-                    },
-                  )
-                  return
-                }
-                const title = await generateConversationTitle(
-                  conversationId,
-                  conversation.messages,
-                  {
-                    force: true,
-                  },
-                )
-                if (title) syncCliConversationTitle(conversationId, title)
-              }}
-              onExportConversation={handleExportChatToVault}
-            >
-              <History size={18} />
-            </ChatListDropdown>
-          </div>
-        </div>
-      )}
-      {activeView === 'composer' && (
-        <div className="yolo-chat-header-right">
-          <div className="yolo-chat-header-buttons">
-            <button
-              type="button"
-              className={`clickable-icon${
-                sparkleView === 'settings' ? ' is-active' : ''
-              }`}
-              aria-label={
-                sparkleView === 'settings'
-                  ? t('sparkle.settings.back', 'Back')
-                  : t('sparkle.settings.open', 'Sparkle settings')
-              }
-              aria-pressed={sparkleView === 'settings'}
-              onClick={() =>
-                onChangeSparkleView(
-                  sparkleView === 'settings' ? 'main' : 'settings',
-                )
-              }
-            >
-              {/* 齿轮与返回箭头同格堆叠、互相交接：这个按钮既是设置入口也是
-                  设置出口，图标自己交代当前按下去会发生什么，设置视图因此
-                  不再需要一行返回栏。 */}
-              <span
-                className={`yolo-sparkle-settings-toggle-icon${
-                  sparkleView === 'settings' ? ' is-open' : ''
-                }`}
-                aria-hidden="true"
-              >
-                <span className="yolo-sparkle-settings-toggle-gear">
-                  <Settings size={18} />
-                </span>
-                <span className="yolo-sparkle-settings-toggle-back">
-                  <ArrowLeft size={18} />
-                </span>
-              </span>
-            </button>
-          </div>
-        </div>
-      )}
+      {crumb}
+      {actions}
+      {onOpenMenu ? (
+        <button
+          type="button"
+          className="clickable-icon yolo-chat-topbar-icon"
+          aria-label={t('chat.projects.more', 'More')}
+          onClick={(event) => onOpenMenu(event.currentTarget)}
+        >
+          <MoreHorizontal size={16} />
+        </button>
+      ) : null}
     </div>
+  )
+}
+
+/**
+ * 当前对话的 Agent，点开换一个（换的是当前对话的 Agent，不开新对话）。按钮里是
+ * 头像、名字，给了模型时再跟上「· YOLO / CLI · 模型」。外形由 className 决定：
+ * 顶部栏是带边框的胶囊，项目主页输入框右上角是无边框的一行字。
+ */
+export function AgentSwitcher({
+  currentAgent,
+  onSwitchAgent,
+  cliRuntimeScope,
+  modelLabel,
+  className,
+  align,
+}: {
+  currentAgent: AgentRef
+  onSwitchAgent: (ref: AgentRef) => void
+  cliRuntimeScope: CliRuntimeScope | undefined
+  /** 不传就只显示名字 */
+  modelLabel?: string | null
+  className: string
+  align?: 'start' | 'end'
+}) {
+  const agentDisplay = useAgentDisplay(currentAgent, cliRuntimeScope)
+  const isYoloAgent = currentAgent.kind === 'assistant'
+  return (
+    <AgentPicker
+      current={currentAgent}
+      onPick={onSwitchAgent}
+      cliRuntimeScope={cliRuntimeScope}
+      triggerClassName={className}
+      align={align}
+      triggerContent={
+        <>
+          <span
+            className={`yolo-agent-switcher-avatar ${
+              isYoloAgent ? 'is-yolo' : 'is-cli'
+            }`}
+          >
+            {agentDisplay.icon}
+          </span>
+          <span className="yolo-agent-switcher-name">{agentDisplay.name}</span>
+          {modelLabel !== undefined ? (
+            <span className="yolo-agent-switcher-meta">
+              {` · ${isYoloAgent ? 'YOLO' : 'CLI'}`}
+              {modelLabel ? ` · ${modelLabel}` : ''}
+            </span>
+          ) : null}
+          <ChevronDown size={12} className="yolo-agent-switcher-chevron" />
+        </>
+      }
+    />
   )
 }

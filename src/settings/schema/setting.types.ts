@@ -15,6 +15,7 @@ import {
   mcpServerConfigSchema,
   mcpServerToolOptionsSchema,
 } from '../../types/mcp.types'
+import { chatProjectSchema } from '../../types/project.types'
 import { llmProviderSchema } from '../../types/provider.types'
 import { REASONING_LEVELS, ReasoningLevel } from '../../types/reasoning'
 import { DEFAULT_CHAT_QUICK_ACCESS_ENTRIES } from '../chatQuickAccess'
@@ -418,7 +419,8 @@ export const yoloSettingsSchema = z.object({
   embeddingModels: resilientArraySchema(embeddingModelSchema),
 
   chatModelId: z.string().catch(''), // model for default chat feature
-  chatTitleModelId: z.string().catch(''), // model for automatic conversation naming
+  // model for automatic conversation naming; empty follows chatModelId
+  chatTitleModelId: z.string().catch(''),
   embeddingModelId: z.string().catch(''), // model for embedding
 
   // System Prompt
@@ -598,11 +600,13 @@ export const yoloSettingsSchema = z.object({
       chatInputHeight: z.number().int().min(80).max(520).optional(),
       chatApplyMode: z.enum(['review-required', 'direct-apply']).optional(),
       chatTitlePrompt: z.string().optional(),
+      // Automatic conversation naming; absent means on.
+      autoTitleEnabled: z.boolean().optional(),
       // Chat mode (ask/agent/max)
       chatMode: z.enum(['ask', 'agent', 'max']).optional(),
       // Auto-approve tool calls (YOLO). Orthogonal to chatMode, and stored per
       // trust profile: Agent and Max each keep their own. Ask has no profile
-      // of its own and reads Agent's. See `yoloPreferenceKeyForMode`.
+      // of its own and reads Agent's. See `trustProfileForMode`.
       agentYoloEnabled: z.boolean().optional(),
       maxYoloEnabled: z.boolean().optional(),
       // Whether the user has acknowledged the first-time full access (YOLO) warning
@@ -617,6 +621,12 @@ export const yoloSettingsSchema = z.object({
       autoContextCompactionThresholdRatio: z.number().min(0).max(1).optional(),
       // Font scale factor for chat messages (1 = default)
       chatFontScale: z.number().min(0.7).max(1.5).optional(),
+      // Show the token / speed / duration line under each reply (off unless set)
+      showResponseInfo: z.boolean().optional(),
+      // Agents pinned under "New chat" in the chat sidebar, as serialized
+      // `AgentRef`s (`assistant:<id>` / `cli:<runtime>` / `hermes:<profile>`).
+      // Unknown entries are skipped on read, not dropped from storage.
+      pinnedAgents: z.array(z.string()).optional(),
       // Image reading & compression for vision tool calls
       imageReadingEnabled: z.boolean().optional(),
       imageCompressionEnabled: z.boolean().optional(),
@@ -843,6 +853,10 @@ export const yoloSettingsSchema = z.object({
 
   // Currently selected assistant ID
   currentAssistantId: z.string().optional(),
+
+  // Chat projects (see `ChatProject`). Conversations point at a project via
+  // `ChatConversation.projectId`; the project itself holds no conversation list.
+  projects: resilientArraySchema(chatProjectSchema),
 
   // Quick Ask selected assistant ID
   quickAskAssistantId: z.string().optional(),

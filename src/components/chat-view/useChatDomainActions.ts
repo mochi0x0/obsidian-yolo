@@ -10,6 +10,7 @@ import { usePlugin } from '../../contexts/plugin-context'
 import { useSettings } from '../../contexts/settings-context'
 import type { ChatMode } from '../../core/agent/chat-mode'
 import { isModuleChatMode, isToolChatMode } from '../../core/agent/chat-mode'
+import { resolveWorkspaceScopeForRuntimeInput } from '../../core/agent/chat-runtime-inputs'
 import { materializeTextEditPlan } from '../../core/edits/textEditEngine'
 import { parseTextEditPlan } from '../../core/edits/textEditPlan'
 import { captureLLMDebugOperation } from '../../core/llm/debugCapture'
@@ -26,7 +27,7 @@ import type {
   ChatToolMessage,
   ChatUserMessage,
 } from '../../types/chat'
-import type { ConversationOverrideSettings } from '../../types/conversation-settings.types'
+import type { ChatProject } from '../../types/project.types'
 import type { ReasoningLevel } from '../../types/reasoning'
 import {
   type ToolCallRequest,
@@ -47,7 +48,6 @@ import {
 } from '../../utils/chat/tool-result-index'
 import { readTFileContent } from '../../utils/obsidian'
 
-import { yoloPreferencePatch } from './chat-input/ChatModeSelect'
 import { invalidateChatRuntimeNavigation } from './cliChatIntegration'
 import { openEditTarget, usableSnapshotPair } from './editTargetIo'
 import { isDelegateSubagentToolName } from './messageNavigatorUtils'
@@ -148,18 +148,17 @@ export type UseChatDomainActionsParams = {
   setChatMessages: Dispatch<SetStateAction<ChatMessage[]>>
   currentConversationId: string
   isCurrentConversationRunActive: boolean
-  conversationOverrides: ConversationOverrideSettings | null
   conversationModelId: string
   chatMode: ChatMode
-  yoloEnabled: boolean
   effectiveCompactionState: ChatConversationCompactionState
   setCompactionState: Dispatch<SetStateAction<ChatConversationCompactionState>>
   assistantGroupBoundaryMessageIds: string[]
   activeBranchByUserMessageIdRef: MutableRefObject<Map<string, string>>
   messageModelMap: Map<string, string>
   reasoningLevel: ReasoningLevel
-  conversationReasoningLevelRef: MutableRefObject<Map<string, ReasoningLevel>>
   selectedAssistant: Assistant | null
+  /** 对话所属项目：批准后恢复的工具调用同样用项目工作区 */
+  conversationProject: ChatProject | null
   setQueryProgress: Dispatch<SetStateAction<QueryProgressState>>
   setUndoingEditSummaryTarget: Dispatch<SetStateAction<string | null>>
   activeApplyRequestKey: string | null
@@ -222,18 +221,16 @@ export function useChatDomainActions({
   setChatMessages,
   currentConversationId,
   isCurrentConversationRunActive,
-  conversationOverrides,
   conversationModelId,
   chatMode,
-  yoloEnabled,
   effectiveCompactionState,
   setCompactionState,
   assistantGroupBoundaryMessageIds,
   activeBranchByUserMessageIdRef,
   messageModelMap,
   reasoningLevel,
-  conversationReasoningLevelRef,
   selectedAssistant,
+  conversationProject,
   setQueryProgress,
   setUndoingEditSummaryTarget,
   activeApplyRequestKey,
@@ -414,7 +411,11 @@ export function useChatDomainActions({
               // reason Agent does — the live path
               // (`useChatStreamManager`) passes it for every built-in mode.
               workspaceScope: isToolChatMode(chatMode)
-                ? selectedAssistant?.workspaceScope
+                ? resolveWorkspaceScopeForRuntimeInput(
+                    selectedAssistant,
+                    conversationProject,
+                    runningMessages,
+                  )
                 : undefined,
               subagentParentContext: isDelegateSubagentToolName(request.name)
                 ? plugin
@@ -509,6 +510,7 @@ export function useChatDomainActions({
       conversationModelId,
       chatMode,
       selectedAssistant,
+      conversationProject,
     ],
   )
 
@@ -617,26 +619,21 @@ export function useChatDomainActions({
         currentConversationId,
         compiledInputMessages,
         {
-          ...(conversationOverrides ?? {}),
-          chatMode,
-          ...yoloPreferencePatch(chatMode, yoloEnabled),
+          messageModelMap: serializeMessageModelMap(
+            compiledInputMessages,
+            persistedMessageModelMap ?? messageModelMap,
+          ),
+          activeBranchByUserMessageId: serializeActiveBranchByUserMessageId(
+            compiledInputMessages,
+            activeBranchByUserMessageIdRef.current,
+          ),
+          compaction: compactionForSubmit,
+          assistantGroupBoundaryMessageIds:
+            normalizeAssistantGroupBoundaryMessageIds(
+              compiledInputMessages,
+              assistantGroupBoundaryMessageIds,
+            ),
         },
-        conversationModelId,
-        serializeMessageModelMap(
-          compiledInputMessages,
-          persistedMessageModelMap ?? messageModelMap,
-        ),
-        serializeActiveBranchByUserMessageId(
-          compiledInputMessages,
-          activeBranchByUserMessageIdRef.current,
-        ),
-        conversationReasoningLevelRef.current.get(currentConversationId) ??
-          reasoningLevel,
-        compactionForSubmit,
-        normalizeAssistantGroupBoundaryMessageIds(
-          compiledInputMessages,
-          assistantGroupBoundaryMessageIds,
-        ),
       )
       void generateConversationTitle(
         currentConversationId,
@@ -663,7 +660,6 @@ export function useChatDomainActions({
       submitChatMutation,
       currentConversationId,
       conversationModelId,
-      conversationOverrides,
       requestContextBuilder,
       abortConversationRun,
       activeBranchByUserMessageIdRef,
@@ -673,7 +669,6 @@ export function useChatDomainActions({
       effectiveCompactionState,
       generateConversationTitle,
       chatMode,
-      yoloEnabled,
       messageModelMap,
       normalizeAssistantGroupBoundaryMessageIds,
       reasoningLevel,
@@ -683,7 +678,6 @@ export function useChatDomainActions({
       setChatMessages,
       setQueryProgress,
       setCompactionState,
-      conversationReasoningLevelRef,
     ],
   )
 

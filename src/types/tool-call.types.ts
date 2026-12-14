@@ -198,6 +198,8 @@ export type CliToolCallMetadata = {
     | 'omp'
     | 'grok'
     | 'codebuddy'
+    | 'antigravity'
+    | 'opencode'
   eventType: string
   name: string
   namespace?: string

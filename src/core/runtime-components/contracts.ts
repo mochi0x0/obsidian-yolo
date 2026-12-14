@@ -6,6 +6,8 @@ export type RuntimeComponentId =
   | 'bash-engine'
   | 'embedding-engine'
   | 'claude-agent-sdk'
+  | 'mathjax-engine'
+  | 'visual-engine'
 
 export type TokenizerComponentApi = Readonly<{
   count(text: string): number
@@ -471,6 +473,117 @@ export type EmbeddingEngineComponentApi = Readonly<{
   dispose(): Promise<void>
 }>
 
+/** A formula to lay out: TeX, inline (`$…$`) or display (`$$…$$`). */
+export type MathRequest = Readonly<{ tex: string; display: boolean }>
+
+/**
+ * A formula as Obsidian's MathJax lays it out in a note, in ems of the text
+ * around it: the same MathJax and font, output as shapes rather than HTML.
+ * Lengths are in ems; y runs down from the baseline.
+ */
+export type MathLayout = Readonly<{
+  /** Its outlines, each once, as SVG path data: a glyph's in font units —
+   * a thousand to the em, y up — and a rule's or stroke's as drawn. A
+   * shape names one by index. */
+  paths: readonly string[]
+  /** What it breaks into: inline math may break between pieces, where
+   * MathJax would wrap it; display math is one piece. */
+  pieces: readonly MathPiece[]
+}>
+
+export type MathPiece = Readonly<{
+  width: number
+  /** Above the baseline. */
+  height: number
+  /** Below the baseline. */
+  depth: number
+  /** After it, the room left when the line goes on past it, or a break
+   * the TeX asks for (`\\`); 0 after the last. */
+  after: number | 'newline'
+  shapes: readonly MathShape[]
+}>
+
+export type MathShape =
+  | Readonly<{
+      kind: 'path'
+      path: number
+      /** From the path's units to the piece's, as SVG's `matrix(a b c d e
+       * f)`: a glyph's own scale, stretched for a tall bracket or a long
+       * arrow, and where its origin is, from the piece's left on the
+       * baseline. */
+      transform: readonly [number, number, number, number, number, number]
+      /** Null: the text's own colour. */
+      color: string | null
+    }>
+  | Readonly<{
+      kind: 'rect'
+      x: number
+      y: number
+      width: number
+      height: number
+      color: string | null
+    }>
+  | Readonly<{
+      /** Text the math font has no glyph for (`\text{中文}`), set in a
+       * text font. */
+      kind: 'text'
+      text: string
+      x: number
+      y: number
+      size: number
+      family: string
+      italic: boolean
+      bold: boolean
+      color: string | null
+    }>
+
+export type MathEngineComponentApi = Readonly<{
+  /** Each request's layout, in order; null for one with something in it
+   * that is not drawn as shapes (an ellipse). */
+  layout(
+    requests: readonly MathRequest[],
+  ): Promise<readonly (MathLayout | null)[]>
+  dispose(): void
+}>
+
+/**
+ * How a `yolo-visual` sandbox is themed: the host's color scheme and the CSS
+ * custom properties carrying its palette and type (the kit's `--color-*`
+ * inputs, `--font-sans`, `--font-text-md-size`).
+ */
+export type VisualSandboxTheme = Readonly<{
+  scheme: 'light' | 'dark'
+  variables: Readonly<Record<string, string>>
+}>
+
+/** What a `yolo-visual` frame posts to the window that hosts it. */
+export type VisualFrameMessage = Readonly<{
+  source: 'yolo-visual'
+  type: 'height'
+  height: number
+}>
+
+/** What a host posts into a `yolo-visual` frame. */
+export type VisualHostMessage = Readonly<{
+  source: 'yolo-visual-host'
+  type: 'theme'
+  theme: VisualSandboxTheme
+}>
+
+/**
+ * The sandbox a model-written `yolo-visual` fragment runs in: the stylesheet,
+ * the tooltip and tab runtime, and D3 when the fragment's script uses it.
+ */
+export type VisualEngineComponentApi = Readonly<{
+  /**
+   * The complete document for one fragment's frame, to be loaded as the
+   * `srcdoc` of an `<iframe sandbox="allow-scripts">`. It reports its content
+   * height as `VisualFrameMessage`s and applies `VisualHostMessage` theme
+   * updates.
+   */
+  buildDocument(fragment: string, theme: VisualSandboxTheme): string
+}>
+
 export type RuntimeComponentApiMap = {
   tokenizer: TokenizerComponentApi
   'pdf-engine': PdfEngineComponentApi
@@ -482,6 +595,8 @@ export type RuntimeComponentApiMap = {
    * belongs to the query object, which its caller closes.
    */
   'claude-agent-sdk': ClaudeSdkModule
+  'mathjax-engine': MathEngineComponentApi
+  'visual-engine': VisualEngineComponentApi
 }
 
 export type RuntimeComponentDefinition<

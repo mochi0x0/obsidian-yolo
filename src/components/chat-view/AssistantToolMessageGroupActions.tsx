@@ -18,6 +18,7 @@ import {
   AssistantToolMessageGroup,
   ChatAssistantMessage,
 } from '../../types/chat'
+import { isInstanceOf } from '../../utils/dom/window-context'
 
 import {
   LLMDebugIconButton,
@@ -274,7 +275,7 @@ export default function AssistantToolMessageGroupActions({
     const handlePointerDown = (event: PointerEvent) => {
       if (
         containerRef.current &&
-        event.target instanceof Node &&
+        isInstanceOf(event.target, Node) &&
         !containerRef.current.contains(event.target)
       ) {
         setIsMoreOpen(false)
@@ -306,7 +307,7 @@ export default function AssistantToolMessageGroupActions({
   return (
     <div
       ref={containerRef}
-      className={`yolo-assistant-message-actions${
+      className={`yolo-assistant-message-actions yolo-message-hover-actions${
         isMoreOpen ? ' is-more-open' : ''
       }`}
     >
@@ -323,6 +324,23 @@ export default function AssistantToolMessageGroupActions({
       {showCopy && <CopyButton messages={messages} />}
       {hasMoreActions ? (
         <div className="yolo-assistant-message-more-group">
+          <button
+            type="button"
+            onClick={() => {
+              if (isDisabled || isEditing) {
+                return
+              }
+              setIsMoreOpen((current) => !current)
+            }}
+            className={`clickable-icon yolo-assistant-message-action-btn yolo-assistant-message-more-button${
+              isMoreOpen ? ' is-open' : ''
+            }`}
+            aria-label={t('sidebar.chatList.moreActions', 'More actions')}
+            aria-expanded={isMoreOpen ? 'true' : 'false'}
+            disabled={isDisabled || isEditing}
+          >
+            <Ellipsis size={12} />
+          </button>
           <div
             className={`yolo-assistant-message-inline-actions${
               isMoreOpen ? ' is-open' : ''
@@ -383,23 +401,6 @@ export default function AssistantToolMessageGroupActions({
               )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              if (isDisabled || isEditing) {
-                return
-              }
-              setIsMoreOpen((current) => !current)
-            }}
-            className={`clickable-icon yolo-assistant-message-action-btn yolo-assistant-message-more-button${
-              isMoreOpen ? ' is-open' : ''
-            }`}
-            aria-label={t('sidebar.chatList.moreActions', 'More actions')}
-            aria-expanded={isMoreOpen ? 'true' : 'false'}
-            disabled={isDisabled || isEditing}
-          >
-            <Ellipsis size={12} />
-          </button>
         </div>
       ) : null}
     </div>

@@ -46,7 +46,8 @@ import type { YoloAgentCapability } from './capability-profile'
 import { resolveWorkspaceScopeForRuntimeInput } from './chat-runtime-inputs'
 import { resolveChatModeRuntime } from './chat-runtime-profiles'
 import { resolveAutoContextCompactionInput } from './compaction'
-import { DEFAULT_ASSISTANT_ID } from './default-assistant'
+import { resolveAssistantOrDefault } from './default-assistant'
+import { type AgentRunKind, HEADLESS_RUN } from './run-kind'
 import type {
   AgentConversationState,
   AgentRunActivity,
@@ -124,6 +125,10 @@ export type YoloAgentRunRequest = {
    * 'vault-read'` 已经会把它设成 true。
    */
   bashReadOnly?: boolean
+  /**
+   * 调用方提供的完整系统提示词。非空时本次 run 是 `caller-prompt`：宿主跳过
+   * 整套段落组装；为空或不传时是 `headless`，由宿主组装。见 `AgentRunKind`。
+   */
   systemPromptOverride?: string
   activity?: AgentRunActivity
   abortSignal?: AbortSignal
@@ -442,6 +447,20 @@ export async function* streamResolvedAgentRunEvents({
   }
 }
 
+/**
+ * A programmatic run never renders in a chat surface: it is `caller-prompt`
+ * when the caller brings a system prompt, `headless` otherwise. A blank prompt
+ * counts as none, matching what prompt assembly has always done with it.
+ */
+function resolveAgentApiRunKind(
+  systemPrompt: string | undefined,
+): AgentRunKind {
+  const trimmed = systemPrompt?.trim()
+  return trimmed
+    ? { kind: 'caller-prompt', systemPrompt: trimmed }
+    : HEADLESS_RUN
+}
+
 export async function resolveAgentApiRunInput({
   request,
   conversationId,
@@ -468,13 +487,22 @@ export async function resolveAgentApiRunInput({
    */
   moduleToolSets?: readonly RegisteredModuleToolSetV1[]
 }): Promise<AgentApiRunInput> {
-  const assistantId =
-    request.assistantId ?? settings.currentAssistantId ?? DEFAULT_ASSISTANT_ID
-  const assistant =
-    settings.assistants.find((candidate) => candidate.id === assistantId) ??
-    null
+  // An explicit id must name a real assistant, as external agent tasks
+  // already require; only an absent one falls back (current, then default).
+  if (
+    request.assistantId !== undefined &&
+    !settings.assistants.some(
+      (candidate) => candidate.id === request.assistantId,
+    )
+  ) {
+    throw new Error(`Unknown assistantId: ${request.assistantId}`)
+  }
+  const assistant = resolveAssistantOrDefault(
+    settings.assistants,
+    request.assistantId ?? settings.currentAssistantId,
+  )
   const requestedModelId =
-    request.modelId || assistant?.modelId || settings.chatModelId
+    request.modelId || assistant.modelId || settings.chatModelId
   const resolvedClient = getChatModelClient({
     settings,
     modelId: requestedModelId,
@@ -488,10 +516,9 @@ export async function resolveAgentApiRunInput({
   )
   const requestedMode = request.mode ?? 'ask'
   const mode = requestedMode === 'agent-full' ? 'agent' : requestedMode
+  const yolo = requestedMode === 'agent-full' ? true : (request.yolo ?? false)
   const chatModeRuntime = resolveChatModeRuntime({
     mode,
-    yoloEnabled:
-      requestedMode === 'agent-full' ? true : (request.yolo ?? false),
     assistant,
     assistantEnabledToolNames,
   })
@@ -516,12 +543,9 @@ export async function resolveAgentApiRunInput({
   })
   const requestContextBuilder = new RequestContextBuilder(
     app,
+    settings,
+    assistant,
     {
-      ...settings,
-      currentAssistantId: assistant?.id,
-    },
-    {
-      includeSkills: true,
       systemPromptSnapshotStore: agentService.getSystemPromptSnapshotStore(),
       getPromptSourceRevision: () =>
         agentService.getPromptSourceWatcher().getRevision(),
@@ -584,19 +608,20 @@ export async function resolveAgentApiRunInput({
       apiType: provider?.apiType ?? null,
       messages,
       conversationId,
-      assistantId: assistant?.id,
+      assistantId: assistant.id,
       sourceUserMessageId,
       requestContextBuilder,
       mcpManager,
       abortSignal,
       allowedToolNames,
-      systemPromptOverride: request.systemPromptOverride,
+      runKind: resolveAgentApiRunKind(request.systemPromptOverride),
       toolPreferences: chatModeRuntime.toolPreferences,
       builtinCapabilityPreferences:
         chatModeRuntime.builtinCapabilityPreferences,
       toolServerPreferences: chatModeRuntime.toolServerPreferences,
       runtimeMode: chatModeRuntime.runtimeMode,
-      bypassToolApproval: chatModeRuntime.bypassToolApproval,
+      // A programmatic run states its trust once, in the request.
+      isToolApprovalBypassed: () => chatModeRuntime.yoloApplies && yolo,
       modePersonaPrompt: chatModeRuntime.modePersonaPrompt,
       modePersonaModuleId: chatModeRuntime.modePersonaModuleId,
       contextPolicy: chatModeRuntime.contextPolicy,
@@ -817,7 +842,7 @@ type SnapshotTracker = {
   toolStatusById: Map<string, YoloAgentEvent & { type: 'tool' }>
 }
 
-function createEmptySnapshotTracker(): SnapshotTracker {
+export function createEmptySnapshotTracker(): SnapshotTracker {
   return {
     assistantTextById: new Map(),
     toolStatusById: new Map(),

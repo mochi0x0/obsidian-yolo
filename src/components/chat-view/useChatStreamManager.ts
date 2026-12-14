@@ -28,6 +28,7 @@ import {
   resolveAutoContextCompactionInput,
 } from '../../core/agent/compaction'
 import { estimateContinuationRequestContextTokens } from '../../core/agent/requestContextEstimate'
+import { CHAT_RUN } from '../../core/agent/run-kind'
 import { buildRuntimeModePrompt } from '../../core/agent/runtime-mode-prompt'
 import {
   type AgentConversationRunSummary,
@@ -37,6 +38,7 @@ import {
 import { getEnabledAssistantToolNames } from '../../core/agent/tool-preferences'
 import { selectAllowedTools } from '../../core/agent/tool-selection'
 import type { AgentRuntimeRunInput } from '../../core/agent/types'
+import { trustProfileForMode } from '../../core/conversation/conversationPreferences'
 import {
   LLMAPIKeyInvalidException,
   LLMAPIKeyNotSetException,
@@ -56,7 +58,7 @@ import {
   ChatConversationCompactionState,
   ChatMessage,
 } from '../../types/chat'
-import { ConversationOverrideSettings } from '../../types/conversation-settings.types'
+import type { ChatProject } from '../../types/project.types'
 import {
   ReasoningLevel,
   normalizeStoredReasoningLevel,
@@ -81,13 +83,13 @@ type UseChatStreamManagerParams = {
   requestContextBuilder: RequestContextBuilder
   currentConversationId: string
   cancelRuntimeRun: (conversationId: string) => void
-  conversationOverrides?: ConversationOverrideSettings
   modelId: string
   chatMode: ChatMode
-  yoloEnabled: boolean
   currentFileOverride?: TFile | null
   currentFileViewState?: import('../../types/mentionable').CurrentFileViewState
   assistantIdOverride?: string
+  /** 对话所属项目：项目工作区替换 Agent 工作区 */
+  conversationProject?: ChatProject | null
   compaction?: ChatConversationCompactionState
   onRunSettled?: (result: { aborted: boolean; failed: boolean }) => void
 }
@@ -175,18 +177,18 @@ export function useChatStreamManager({
   requestContextBuilder,
   currentConversationId,
   cancelRuntimeRun,
-  conversationOverrides,
   modelId,
   chatMode,
-  yoloEnabled,
   currentFileOverride,
   currentFileViewState,
   assistantIdOverride,
+  conversationProject,
   compaction,
   onRunSettled,
 }: UseChatStreamManagerParams): UseChatStreamManager {
   const app = useApp()
   const plugin = usePlugin()
+  const preferencesStore = plugin.getConversationPreferencesStore()
   const { settings, setSettings } = useSettings()
   const { getMcpManager } = useMcp()
   const chatManager = useChatManager()
@@ -369,7 +371,6 @@ export function useChatStreamManager({
       const effectiveModel = resolvedClient.model
       const chatModeRuntime = resolveChatModeRuntime({
         mode: chatMode,
-        yoloEnabled,
         app,
         assistant: selectedAssistant,
         assistantEnabledToolNames: getEnabledAssistantToolNames(
@@ -436,6 +437,8 @@ export function useChatStreamManager({
           modePersonaModuleId: chatModeRuntime.modePersonaModuleId,
           moduleChatModeId: chatModeRuntime.moduleChatModeId,
           contextPolicy: chatModeRuntime.contextPolicy,
+          project: conversationProject,
+          runKind: CHAT_RUN,
           // Reuse the frozen snapshot; never create one outside the real request.
           systemPromptSnapshotMode: 'reuse',
         })
@@ -478,6 +481,8 @@ export function useChatStreamManager({
             modePersonaModuleId: chatModeRuntime.modePersonaModuleId,
             moduleChatModeId: chatModeRuntime.moduleChatModeId,
             contextPolicy: chatModeRuntime.contextPolicy,
+            project: conversationProject,
+            runKind: CHAT_RUN,
           })
       } catch (error) {
         console.warn(
@@ -505,7 +510,7 @@ export function useChatStreamManager({
       assistantIdOverride,
       chatMode,
       resolveModuleChatMode,
-      yoloEnabled,
+      conversationProject,
       currentConversationId,
       currentFileOverride,
       currentFileViewState,
@@ -631,8 +636,7 @@ export function useChatStreamManager({
         const currentProvider = settings.providers.find(
           (provider) => provider.id === resolvedClient.model.providerId,
         )
-        const deliveryMode: ResponseDeliveryMode =
-          conversationOverrides?.stream === false ? 'buffered' : 'incremental'
+        const deliveryMode: ResponseDeliveryMode = 'incremental'
 
         const modelTemperature = resolvedClient.model.temperature
         const modelTopP = resolvedClient.model.topP
@@ -640,7 +644,6 @@ export function useChatStreamManager({
         const effectiveModel = resolvedClient.model
         const chatModeRuntime = resolveChatModeRuntime({
           mode: chatMode,
-          yoloEnabled,
           app,
           assistant: selectedAssistant,
           assistantEnabledToolNames: getEnabledAssistantToolNames(
@@ -689,8 +692,8 @@ export function useChatStreamManager({
           resolveAutoContextCompactionInput({ settings, model })
         const requestParams = {
           deliveryMode,
-          temperature: conversationOverrides?.temperature ?? modelTemperature,
-          top_p: conversationOverrides?.top_p ?? modelTopP,
+          temperature: modelTemperature,
+          top_p: modelTopP,
           max_tokens: modelMaxTokens,
           primaryRequestTimeoutMs:
             settings.continuationOptions.primaryRequestTimeoutMs,
@@ -698,7 +701,20 @@ export function useChatStreamManager({
             settings.continuationOptions.streamFallbackRecoveryEnabled,
         }
         const effectiveCompactionForRequest = compactionOverride ?? compaction
+        // Asked at every tool call, from the conversation's trust profile as
+        // it is then — not as it was when this run started. The run may
+        // outlive this view (background results wake it), so it reads the
+        // store, not this view's snapshot.
+        const runChatMode = chatMode
+        const isToolApprovalBypassed = (): boolean => {
+          if (!chatModeRuntime.yoloApplies) return false
+          const preferences = preferencesStore.get(conversationId)
+          return preferences
+            ? preferences.yolo[trustProfileForMode(runChatMode)]
+            : false
+        }
         const baseInput = {
+          runKind: CHAT_RUN,
           messages: chatMessages,
           assistantId: selectedAssistant?.id,
           requestContextBuilder,
@@ -712,7 +728,7 @@ export function useChatStreamManager({
             chatModeRuntime.builtinCapabilityPreferences,
           toolServerPreferences: chatModeRuntime.toolServerPreferences,
           runtimeMode: chatModeRuntime.runtimeMode,
-          bypassToolApproval: chatModeRuntime.bypassToolApproval,
+          isToolApprovalBypassed,
           blockedCommandPrefixes: settings.mcp.builtinCapabilityOptions.terminal
             ?.blockedPrefixes ?? [...DEFAULT_BLOCKED_PREFIXES],
           // The assistant selector stays populated in settings even while a
@@ -721,7 +737,11 @@ export function useChatStreamManager({
           // otherwise takes no part at all.
           workspaceScope: isModuleMode
             ? undefined
-            : resolveWorkspaceScopeForRuntimeInput(selectedAssistant),
+            : resolveWorkspaceScopeForRuntimeInput(
+                selectedAssistant,
+                conversationProject,
+                chatMessages,
+              ),
           allowedSkillPaths,
           bashReadOnly: chatModeRuntime.bashReadOnly,
           moduleToolApprovalPolicies:
@@ -733,12 +753,9 @@ export function useChatStreamManager({
           modePersonaModuleId: chatModeRuntime.modePersonaModuleId,
           moduleChatModeId: chatModeRuntime.moduleChatModeId,
           contextPolicy: chatModeRuntime.contextPolicy,
+          project: conversationProject,
           requestParams,
           contextualInjections,
-          geminiTools: {
-            useWebSearch: conversationOverrides?.useWebSearch ?? false,
-            useUrlContext: conversationOverrides?.useUrlContext ?? false,
-          },
           // Only providers that keep a native session ever read these; for
           // every other provider they are inert, so they are built
           // unconditionally rather than by sniffing the selected provider.
@@ -753,7 +770,8 @@ export function useChatStreamManager({
                 }),
               }
             : {}),
-          nativeToolPolicy: resolveNativeToolPolicy(chatModeRuntime),
+          nativeToolPolicy: () =>
+            resolveNativeToolPolicy(chatModeRuntime, isToolApprovalBypassed()),
           sourceUserMessageId: assistantContinuation?.sourceUserMessageId,
           continueAssistantMessageId: assistantContinuation?.assistantMessageId,
         }
@@ -865,12 +883,8 @@ export function useChatStreamManager({
                 abortSignal: branchAbortController.signal,
                 requestParams: {
                   ...requestParams,
-                  temperature:
-                    conversationOverrides?.temperature ??
-                    branchResolvedClient.model.temperature,
-                  top_p:
-                    conversationOverrides?.top_p ??
-                    branchResolvedClient.model.topP,
+                  temperature: branchResolvedClient.model.temperature,
+                  top_p: branchResolvedClient.model.topP,
                   max_tokens: branchResolvedClient.model.maxOutputTokens,
                 },
               },
@@ -980,7 +994,6 @@ export function useChatStreamManager({
       const effectiveModel = resolvedClient.model
       const chatModeRuntime = resolveChatModeRuntime({
         mode: chatMode,
-        yoloEnabled,
         app,
         assistant: selectedAssistant,
         assistantEnabledToolNames: getEnabledAssistantToolNames(
@@ -1012,6 +1025,8 @@ export function useChatStreamManager({
         modePersonaModuleId: chatModeRuntime.modePersonaModuleId,
         moduleChatModeId: chatModeRuntime.moduleChatModeId,
         contextPolicy: chatModeRuntime.contextPolicy,
+        project: conversationProject,
+        runKind: CHAT_RUN,
       }
     },
     [
@@ -1019,8 +1034,8 @@ export function useChatStreamManager({
       assistantIdOverride,
       chatMode,
       resolveModuleChatMode,
-      yoloEnabled,
       compaction,
+      conversationProject,
       currentConversationId,
       currentFileOverride,
       currentFileViewState,

@@ -33,6 +33,7 @@ import type {
   SpreadPage,
   SpreadRect,
 } from './fileFormat'
+import { NODE_TITLE } from './title'
 
 /**
  * How a spread is first laid out, in world units — whole cells of the board's
@@ -55,11 +56,12 @@ export const SPREAD_METRICS: SpreadMetrics = Object.freeze({
   /** Between two sheets, across and down: enough to read them as separate
    * pieces of paper rather than one long page. */
   gap: 26,
-  /** The title's height; it is one sheet wide (`layoutSpreadGrid`). */
-  titleHeight: 39,
-  /** Between the title and the first row of sheets: enough that a
-   * selected title's ring clears the paper, no more. */
-  titleGap: 6,
+  /** The title's height (domain/title.ts); it is one sheet wide
+   * (`layoutSpreadGrid`). */
+  titleHeight: NODE_TITLE.height,
+  /** Between the title and the first row of sheets, as between any title
+   * and what it heads. */
+  titleGap: NODE_TITLE.gap,
 })
 
 /** A page's own proportions — its width and height in any one unit. */
@@ -579,25 +581,6 @@ export function currentSpreadColumns(
     count += 1
   }
   return Math.max(1, count)
-}
-
-/**
- * How wide a spread's title may run before its name wraps: across its first
- * row of sheets, from the title's left edge — the width the document takes on
- * the board. Never narrower than a page at its default width, though: a
- * document sized down to thumbnails, one column across, would otherwise
- * leave its name a character or two a line.
- */
-export function spreadTitleMaxWidth(
-  title: Readonly<{ x: number; w: number }>,
-  sheets: readonly Readonly<{ x: number; y: number; w: number }>[],
-  metrics = SPREAD_METRICS,
-): number {
-  let right = title.x + title.w
-  for (const sheet of sheets.slice(0, currentSpreadColumns(sheets, metrics))) {
-    right = Math.max(right, sheet.x + sheet.w)
-  }
-  return Math.max(right - title.x, metrics.pageWidth)
 }
 
 function sheetHeight(page: PageSize, width: number): number {

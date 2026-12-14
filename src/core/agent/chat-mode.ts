@@ -96,3 +96,66 @@ export type ToolChatMode = Extract<BuiltinChatMode, 'agent' | 'max'>
 export const isToolChatMode = (
   mode: ChatModeSelectOptionValue,
 ): mode is ToolChatMode => mode === 'agent' || mode === 'max'
+
+export const isChatMode = (value: string): value is ChatMode =>
+  value === 'ask' ||
+  value === 'agent' ||
+  value === 'max' ||
+  isModuleChatMode(value)
+
+/**
+ * Normalizes a persisted chat mode value (conversation override, seeded
+ * settings default): historical aliases are folded first, then a built-in
+ * value or a *fully format-valid* module mode id passes through unchanged —
+ * this does NOT check registry availability, so it stays usable without a
+ * registry snapshot (e.g. seeding React state on first render). Anything
+ * else falls back to `fallback`. Use `resolveEffectiveChatMode` to further
+ * resolve a persisted value against the live registry before running it.
+ */
+export const normalizePersistedChatMode = (
+  raw: string | null | undefined,
+  fallback: ChatMode,
+): ChatMode => {
+  if (raw === 'chat') {
+    return 'ask'
+  }
+  // Legacy value: `agent-full` used to encode "agent + auto-approval". The
+  // capability is just Agent now; the YOLO bit is recovered via
+  // `normalizeYoloEnabled`.
+  if (raw === 'agent-full') {
+    return 'agent'
+  }
+  if (raw && isChatMode(raw)) {
+    return raw
+  }
+  return fallback
+}
+
+/**
+ * Recover the orthogonal YOLO flag, including from the legacy `agent-full`
+ * value that conflated mode and auto-approval.
+ */
+export const normalizeYoloEnabled = (
+  rawMode: string | null | undefined,
+  rawYolo: boolean | null | undefined,
+  fallback = false,
+): boolean => {
+  if (rawMode === 'agent-full') {
+    return true
+  }
+  if (typeof rawYolo === 'boolean') {
+    return rawYolo
+  }
+  return fallback
+}
+
+/**
+ * The overrides / chatOptions patch that stores `enabled` for `mode`. A trust
+ * profile belongs to one mode: Max owns one, and every other mode keeps
+ * Agent's (see `trustProfileForMode`).
+ */
+export const yoloPreferencePatch = (
+  mode: ChatModeSelectOptionValue,
+  enabled: boolean,
+): { agentYoloEnabled: boolean } | { maxYoloEnabled: boolean } =>
+  mode === 'max' ? { maxYoloEnabled: enabled } : { agentYoloEnabled: enabled }

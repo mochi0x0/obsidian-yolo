@@ -54,12 +54,18 @@ const READS_AT_ONCE = 6
  * every page of every open spread, each frame, was the costliest thing a pan
  * across a large spread did. */
 const SCAN_INTERVAL_MOVING_MS = 70
+/** How often they are looked over while the board is still and pictures
+ * are being made: each one that lands asks for a look, and a source that
+ * makes them quickly (a worker's) would have the board looked over after
+ * every one — the costliest thing on the main thread while a board filled
+ * in. Nothing waits on it: each look starts as many as there are slots. */
+const SCAN_INTERVAL_MAKING_MS = 50
 /** How a picture is kept: a few kilobytes each. A WebView that cannot write
  * it gives PNG, which is larger and as good. */
 const ENCODING = 'image/webp'
 const ENCODING_QUALITY = 0.8
 
-export type PictureSourceId = 'pdf' | 'image' | 'card'
+export type PictureSourceId = 'pdf' | 'image' | 'card' | 'page'
 
 /** Which picture: of what source, in which of its groups (host/
  * pictureStore.ts), under which key there. */
@@ -83,9 +89,10 @@ export type WantedPicture = PictureRef &
 type Want = WantedPicture & Readonly<{ screen: number }>
 
 /** A picture a source has made, whole: the scheduler holds, keeps and then
- * empties the canvas. */
+ * lets go of the image. */
 export type DrawnPicture = Readonly<{
-  canvas: HTMLCanvasElement
+  /** A canvas drawn here, or a bitmap drawn elsewhere (a worker's). */
+  image: HTMLCanvasElement | ImageBitmap
   meta: unknown
 }>
 
@@ -106,7 +113,10 @@ export type PictureTurn = Readonly<{
 /** What makes one kind of picture. */
 export type PictureSource = Readonly<{
   id: PictureSourceId
-  store: PictureStore
+  /** Where its pictures are kept on the device. None for a source whose
+   * pictures cost less to make again than to read back: they are made
+   * whenever they are wanted and not held. */
+  store?: PictureStore
   /** What its errors are reported as. */
   label: string
   turn: PictureTurn
@@ -279,6 +289,13 @@ export class Pictures {
     }
     const now = this.deps.doc.defaultView?.performance.now() ?? 0
     if (!idle && now - this.lastScanAt < SCAN_INTERVAL_MOVING_MS) return
+    if (
+      idle &&
+      this.drawing.size > 0 &&
+      now - this.lastScanAt < SCAN_INTERVAL_MAKING_MS
+    ) {
+      return
+    }
     this.lastScanAt = now
     // Settled as of this look: whatever it starts says when it lands.
     this.complete = true
@@ -416,6 +433,16 @@ export class Pictures {
       }
       for (const want of wants) {
         if (!this.canDraw(source.id)) break
+        // Nowhere to keep it and no room to hold it: made once there is
+        // room, or once it is nearer than what is held — else it would be
+        // made, dropped and made again on every look.
+        if (
+          !source.store &&
+          full &&
+          (!farthestHeld || want.distance >= farthestHeld.distance)
+        ) {
+          break
+        }
         if (!source.turn.begin(want, this.wake)) break
         const k = refKey(want)
         this.drawing.set(k, source.id)
@@ -527,6 +554,83 @@ export class Pictures {
 
   /** The state of a group whose pictures are wanted, asking its store what
    * it has of it on first sight. */
+  /**
+   * Takes a picture made elsewhere, for a source whose pictures cannot be
+   * made on request — a page's, which only the page can draw, and only while
+   * it is up (./pagePictures.ts). Held and kept as one made here is; `image`
+   * is the caller's to let go of afterwards. `width` is how wide what it
+   * stands for is on the board, in world units.
+   */
+  async put(
+    ref: PictureRef,
+    stamp: string,
+    width: number,
+    image: HTMLCanvasElement,
+  ): Promise<void> {
+    if (this.destroyed) return
+    const group = this.group(ref)
+    if (!group) return
+    const gk = groupKey(ref.source, ref.group)
+    const screen = width * this.deps.resolution()
+    try {
+      await this.keep(group, { ...ref, stamp, screen }, { image, meta: null })
+    } catch (error) {
+      if (this.groups.get(gk) !== group) return
+      this.deps.reportError(group.source.label, error)
+    }
+  }
+
+  /** Holds a picture and keeps it on the device, as much of each as there
+   * is room and a store for. */
+  private async keep(
+    group: GroupState,
+    want: PictureRef & Readonly<{ stamp: string; screen: number }>,
+    { image, meta }: DrawnPicture,
+  ): Promise<void> {
+    const gk = groupKey(want.source, want.group)
+    const k = refKey(want)
+    const win = this.deps.doc.defaultView
+    if (!win) return
+    const fullWidth = image.width
+    const level = levelFor(want.screen, fullWidth)
+    // Past the budget it is only kept, not held: the scan reads it back
+    // once it is nearer than the farthest held.
+    const held = this.bytes < this.budget
+    const store = group.source.store
+    // A picture made past the budget with nowhere to keep it is made
+    // again when it is wanted nearer.
+    if (!held && !store) return
+    const [bitmap, encoded] = await Promise.all([
+      held ? win.createImageBitmap(image, resizedTo(level, fullWidth)) : null,
+      store ? encode(image) : null,
+    ])
+    if (this.destroyed || this.groups.get(gk) !== group) {
+      bitmap?.close()
+      return
+    }
+    if (bitmap) this.hold(k, { bitmap, level, fullWidth, stamp: want.stamp })
+    if (meta !== null) group.metas.set(want.key, meta)
+    if (encoded && store) {
+      const picture: StoredPicture = {
+        width: fullWidth,
+        height: image.height,
+        stamp: want.stamp,
+        meta,
+      }
+      store.write(
+        group.group,
+        group.version,
+        want.key,
+        await encoded.arrayBuffer(),
+        picture,
+      )
+      group.stored?.set(want.key, picture)
+    }
+    this.failed.delete(k)
+    this.complete = false
+    if (bitmap) this.deps.onChange(want.source, want.group, want.key)
+  }
+
   private group(ref: PictureRef): GroupState | null {
     const k = groupKey(ref.source, ref.group)
     const known = this.groups.get(k)
@@ -543,7 +647,13 @@ export class Pictures {
       metas: new Map(),
     }
     this.groups.set(k, state)
-    void source.store.entries(ref.group, version).then(
+    const store = source.store
+    if (!store) {
+      // Nothing kept: every picture of it is made.
+      state.stored = new Map()
+      return state
+    }
+    void store.entries(ref.group, version).then(
       (entries) => {
         if (this.groups.get(k) !== state) return
         this.complete = false
@@ -567,15 +677,13 @@ export class Pictures {
     const group = this.groups.get(gk)
     const stored = group?.stored?.get(want.key)
     if (!group || !stored) return
+    const store = group.source.store
+    if (!store) return
     const k = refKey(want)
     const level = levelFor(want.screen, stored.width)
     this.reading.add(k)
     void (async () => {
-      const data = await group.source.store.read(
-        group.group,
-        group.version,
-        want.key,
-      )
+      const data = await store.read(group.group, group.version, want.key)
       if (this.groups.get(gk) !== group) return
       if (!data) {
         // Gone from the device after all: made instead.
@@ -626,55 +734,16 @@ export class Pictures {
         this.failed.set(k, want.stamp)
         return
       }
-      const { canvas, meta } = drawn
-      const win = this.deps.doc.defaultView
-      if (!win) return
       if (source.settle && !(await source.settle())) return
       if (this.destroyed || this.groups.get(gk) !== group) return
-      const fullWidth = canvas.width
-      const level = levelFor(want.screen, fullWidth)
-      // Past the budget it is only kept, not held: the scan reads it back
-      // once it is nearer than the farthest held.
-      const held = this.bytes < this.budget
-      const [bitmap, encoded] = await Promise.all([
-        held
-          ? win.createImageBitmap(canvas, resizedTo(level, fullWidth))
-          : null,
-        encode(canvas),
-      ])
-      if (this.destroyed || this.groups.get(gk) !== group) {
-        bitmap?.close()
-        return
-      }
-      if (bitmap) this.hold(k, { bitmap, level, fullWidth, stamp: want.stamp })
-      if (meta !== null) group.metas.set(want.key, meta)
-      if (encoded) {
-        const picture: StoredPicture = {
-          width: fullWidth,
-          height: canvas.height,
-          stamp: want.stamp,
-          meta,
-        }
-        source.store.write(
-          group.group,
-          group.version,
-          want.key,
-          await encoded.arrayBuffer(),
-          picture,
-        )
-        group.stored?.set(want.key, picture)
-      }
-      if (bitmap) this.deps.onChange(want.source, want.group, want.key)
+      await this.keep(group, want, drawn)
     } catch (error) {
       // A group dropped meanwhile was closed under the draw: not a failure.
       if (this.groups.get(gk) !== group) return
       this.deps.reportError(source.label, error)
       this.failed.set(k, want.stamp)
     } finally {
-      if (drawn !== null && drawn !== 'unavailable') {
-        drawn.canvas.width = 0
-        drawn.canvas.height = 0
-      }
+      if (drawn !== null && drawn !== 'unavailable') release(drawn.image)
     }
   }
 
@@ -804,8 +873,28 @@ export function resizedTo(
 const bitmapBytes = (bitmap: ImageBitmap): number =>
   bitmap.width * bitmap.height * 4
 
-function encode(canvas: HTMLCanvasElement): Promise<Blob | null> {
+function encode(image: HTMLCanvasElement | ImageBitmap): Promise<Blob | null> {
+  // Only the sources that keep pictures on the device encode them, and they
+  // draw on a canvas of their own.
+  if (!isCanvas(image)) return Promise.resolve(null)
   return new Promise((resolve) =>
-    canvas.toBlob(resolve, ENCODING, ENCODING_QUALITY),
+    image.toBlob(resolve, ENCODING, ENCODING_QUALITY),
   )
+}
+
+/** Told apart by shape: a popout's canvas is another window's class. */
+function isCanvas(
+  image: HTMLCanvasElement | ImageBitmap,
+): image is HTMLCanvasElement {
+  return 'toBlob' in image
+}
+
+/** Lets go of a drawn image's memory now rather than at collection. */
+function release(image: HTMLCanvasElement | ImageBitmap): void {
+  if (isCanvas(image)) {
+    image.width = 0
+    image.height = 0
+  } else {
+    image.close()
+  }
 }

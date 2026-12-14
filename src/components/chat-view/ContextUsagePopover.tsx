@@ -1,5 +1,5 @@
 import * as Popover from '@radix-ui/react-popover'
-import { type RefObject, useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { useLanguage } from '../../contexts/language-context'
 import type { CliContextUsageCategory } from '../../core/cli-runtime/types'
@@ -10,6 +10,7 @@ import { YoloPopoverContent } from '../common/popover'
 import ContextUsageRing from './ContextUsageRing'
 import {
   type ContextBreakdownInputs,
+  type ContextBreakdownState,
   useContextBreakdown,
 } from './useContextBreakdown'
 
@@ -39,14 +40,59 @@ const BUCKET_CLASS: Record<BucketKey, string> = {
 // buckets stay visible. Affects bar visuals only — list numbers stay truthful.
 const MIN_BAR_PERCENT = 0.6
 
+/**
+ * Express the local per-bucket estimate in the server's total (#646). The
+ * local tokenizer cannot match every model's vocabulary — a CJK-heavy chat can
+ * read far above what the provider counts — so its absolute total must not
+ * stand next to the window size. Once the server has reported `prompt_tokens`,
+ * the estimate only decides how that total splits across buckets; before then
+ * (a chat's first turn) the estimate is all there is.
+ */
+export function anchorBreakdownToServerTotal(
+  breakdown: ContextBreakdownState,
+  promptTokens: number,
+): ContextBreakdownState {
+  if (
+    breakdown.status !== 'ready' ||
+    promptTokens <= 0 ||
+    breakdown.data.total <= 0
+  ) {
+    return breakdown
+  }
+  const scale = promptTokens / breakdown.data.total
+  return {
+    status: 'ready',
+    data: {
+      ...breakdown.data,
+      buckets: breakdown.data.buckets.map((bucket) => ({
+        ...bucket,
+        tokens: Math.round(bucket.tokens * scale),
+      })),
+      total: promptTokens,
+    },
+  }
+}
+
+/** 对话顶部栏显示的上下文占用：YOLO 和 CLI 运行时各自组装后交给头部 */
+export type ChatContextUsage = {
+  promptTokens: number
+  maxContextTokens: number | null
+  cacheHitRate?: number
+  label: string
+  /** When provided, the popover includes the native local-estimate breakdown. */
+  buildBreakdownInputs?: () =>
+    | ContextBreakdownInputs
+    | null
+    | Promise<ContextBreakdownInputs | null>
+  /** Provider-reported categories (Claude getContextUsage). */
+  categories?: readonly CliContextUsageCategory[]
+}
+
 export type ContextUsagePopoverProps = {
   promptTokens: number
   maxContextTokens: number | null
   cacheHitRate?: number
   label: string
-  /** Anchor ref pointing at the input-container so the popover lines up with
-   * the input box (not just the ring). */
-  anchorRef: RefObject<HTMLElement | null>
   /** When provided, opens the native per-bucket local estimate breakdown. */
   buildInputs?: () =>
     | ContextBreakdownInputs
@@ -62,7 +108,6 @@ export default function ContextUsagePopover({
   maxContextTokens,
   cacheHitRate,
   label,
-  anchorRef,
   buildInputs,
   categories,
 }: ContextUsagePopoverProps) {
@@ -72,9 +117,13 @@ export default function ContextUsagePopover({
   const remoteCategories = !showLocalBreakdown ? (categories ?? []) : []
   const showRemoteBreakdown = remoteCategories.length > 0
 
-  const breakdown = useContextBreakdown(
+  const localBreakdown = useContextBreakdown(
     open && showLocalBreakdown,
     buildInputs ?? (() => null),
+  )
+  const breakdown = useMemo(
+    () => anchorBreakdownToServerTotal(localBreakdown, promptTokens),
+    [localBreakdown, promptTokens],
   )
 
   const handleOpenChange = useCallback((next: boolean) => {
@@ -120,16 +169,6 @@ export default function ContextUsagePopover({
 
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
-      {/* Radix typing wants RefObject<Measurable> with no null in current.
-          HTMLElement is structurally Measurable; the cast is safe and avoids
-          forcing the caller to keep two refs in lockstep. */}
-      <Popover.Anchor
-        virtualRef={
-          anchorRef as unknown as React.RefObject<{
-            getBoundingClientRect: () => DOMRect
-          }>
-        }
-      />
       <Popover.Trigger asChild>
         <ContextUsageRing
           promptTokens={promptTokens}
@@ -139,31 +178,20 @@ export default function ContextUsagePopover({
       </Popover.Trigger>
       <YoloPopoverContent
         variant="default"
-        anchorRef={anchorRef}
-        side="top"
-        align="start"
+        side="bottom"
+        align="end"
         sideOffset={8}
         collisionPadding={8}
         className="yolo-context-breakdown-popover"
         onOpenAutoFocus={(event) => {
-          // Don't steal focus from the input box.
+          // Don't steal focus from the composer.
           event.preventDefault()
         }}
       >
         <div className="yolo-context-breakdown">
           <div className="yolo-context-breakdown__header">
-            <div className="yolo-context-breakdown__title-row">
-              <div className="yolo-context-breakdown__title">
-                {t('chat.contextBreakdown.title', 'Context')}
-              </div>
-              {showLocalBreakdown ? (
-                <div className="yolo-context-breakdown__caption">
-                  {t(
-                    'chat.contextBreakdown.localEstimateCaption',
-                    '本地估算，可能与服务端计费存在偏差',
-                  )}
-                </div>
-              ) : null}
+            <div className="yolo-context-breakdown__title">
+              {t('chat.contextBreakdown.title', 'Context')}
             </div>
             <div className="yolo-context-breakdown__summary">
               <div className="yolo-context-breakdown__metrics">

@@ -3,6 +3,7 @@ import { App } from 'obsidian'
 import { DEFAULT_UNTITLED_CONVERSATION_TITLE } from '../../constants'
 import { ChatManager } from '../../database/json/chat/ChatManager'
 import { compactConversationMessagesForStorage } from '../../database/json/chat/promptSnapshotStore'
+import type { ChatConversation } from '../../database/json/chat/types'
 import type { YoloSettings } from '../../settings/schema/setting.types'
 import type {
   ChatConversationCompactionState,
@@ -30,6 +31,7 @@ const serializeChatMessage = (message: ChatMessage): SerializedChatMessage => {
         reasoningLevel: message.reasoningLevel,
         timeContext: message.timeContext,
         injectedContext: message.injectedContext,
+        deliveredMidTurn: message.deliveredMidTurn,
       }
     case 'assistant':
       return {
@@ -82,6 +84,15 @@ const serializeChatMessage = (message: ChatMessage): SerializedChatMessage => {
 export const createAgentConversationPersistence = (
   app: App,
   getSettings: () => YoloSettings,
+  options: {
+    /**
+     * Fields a conversation's file starts with besides its messages — its
+     * preferences, which live in memory until the file exists.
+     */
+    getNewConversationFields?: (
+      conversationId: string,
+    ) => Partial<ChatConversation> | undefined
+  } = {},
 ) => {
   return {
     persistConversationMessages: async ({
@@ -98,36 +109,34 @@ export const createAgentConversationPersistence = (
       const settings = getSettings()
       const chatManager = new ChatManager(app, settings)
       const serializedMessages = messages.map(serializeChatMessage)
-      const existingConversation = await chatManager.findById(conversationId)
-      const compactedMessages = await compactConversationMessagesForStorage({
-        app,
-        conversationId,
-        messages: serializedMessages,
-        previousMessages: existingConversation?.messages,
-        settings,
-      })
-
-      if (existingConversation) {
-        await chatManager.updateChat(
+      await chatManager.mutateChat(conversationId, async (current) => {
+        const compactedMessages = await compactConversationMessagesForStorage({
+          app,
           conversationId,
-          {
-            messages: compactedMessages,
-            compaction:
-              compaction ??
-              normalizeChatConversationCompactionState(
-                existingConversation.compaction,
-              ),
-          },
-          touchUpdatedAt === undefined ? undefined : { touchUpdatedAt },
-        )
-      } else {
-        await chatManager.createChat({
+          messages: serializedMessages,
+          previousMessages: current?.messages,
+          settings,
+        })
+        if (current) {
+          return ChatManager.applyUpdates(
+            current,
+            {
+              messages: compactedMessages,
+              compaction:
+                compaction ??
+                normalizeChatConversationCompactionState(current.compaction),
+            },
+            touchUpdatedAt === undefined ? undefined : { touchUpdatedAt },
+          )
+        }
+        return ChatManager.newChat({
+          ...options.getNewConversationFields?.(conversationId),
           id: conversationId,
           title: DEFAULT_UNTITLED_CONVERSATION_TITLE,
           messages: compactedMessages,
           compaction: compaction ?? [],
         })
-      }
+      })
 
       window.dispatchEvent(new CustomEvent(CHAT_HISTORY_UPDATED_EVENT))
     },

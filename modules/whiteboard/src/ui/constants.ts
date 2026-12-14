@@ -5,7 +5,7 @@
 // zero-dependency contract (it doesn't need these; only src/ui/canvas.ts's
 // rAF loop does).
 
-import { parseBoard } from '../domain/fileFormat'
+import { type BoardNode, parseBoard } from '../domain/fileFormat'
 import { fileNodeKind } from '../domain/naming'
 import { portalSizeFor } from '../domain/portals'
 
@@ -127,7 +127,7 @@ export const RECOMPUTE_INTERVAL_MS = 70
  * makes a count an honest budget for them.
  *
  * Building a card's **content** is not in here — that has a budget of its own
- * (CONTENT_BUILD_START_CAP_PER_FRAME) and a gate of its own (FRAME_ON_TIME_MS),
+ * (CONTENT_BUILDS_PER_MOVING_FRAME) and a gate of its own (FRAME_ON_TIME_PERIODS),
  * because its cost is a property of the note behind the card rather than of
  * the card.
  */
@@ -154,14 +154,30 @@ export const UNMOUNT_QUOTA_PER_FRAME = 40
  * A cap on *starts*, not on builds in flight. A note card reads its file
  * before it can render, and the read is nearly free; each build re-checks the
  * frame gate when it lands (`renderMarkdownInto`), so this only has to be
- * finite, not tight.
+ * finite, not tight. While the camera moves, the builds themselves are
+ * counted too (CONTENT_BUILDS_PER_MOVING_FRAME).
  */
 export const CONTENT_BUILD_START_CAP_PER_FRAME = 3
 
 /**
- * Frame interval, in milliseconds, above which the canvas treats the last
- * frame as having overrun and stops starting new content builds *while the
- * camera is moving*.
+ * How many cards may have their content built — or, parked, be shown again —
+ * in one frame while the camera moves.
+ *
+ * One. Since the GPU scene draws every card it can (../gpu/), the cards
+ * still built here are the ones it cannot: a diagram, an embed, HTML, an
+ * image not kept yet. Those are the heaviest — one costs ~25ms of render,
+ * style and layout, and a diagram ~20ms more in Obsidian's own renderer the
+ * frame after (measured 2026-11-08, first zoom into a 3000-card board) — so
+ * three at once was a 60–70ms frame. A parked card shown again is the same
+ * bill smaller: its whole content's style and layout, ~4ms. Until its turn
+ * the scene, or its picture, stands in for it.
+ */
+export const CONTENT_BUILDS_PER_MOVING_FRAME = 1
+
+/**
+ * How many display periods a frame may take before the canvas treats it as
+ * having overrun and stops building card content on the next *while the
+ * camera is moving* (./canvas/framePace.ts reads the period).
  *
  * A count cannot bound content building the way it bounds the quotas above,
  * because what a card costs to build is a property of the note behind it:
@@ -179,18 +195,19 @@ export const CONTENT_BUILD_START_CAP_PER_FRAME = 3
  * every frame qualifies and nothing changes; on a heavy one the canvas builds
  * on the frames it can afford and skips the ones it cannot.
  *
- * 20ms is the same bar the benchmark counts dropped frames at: comfortably
- * above a 120Hz frame (8.3ms) and a 60Hz one (16.7ms), so an on-time frame at
- * either rate qualifies, and nothing slower than 50fps does.
+ * A period and a half: a frame that came in on its vsync qualifies, one that
+ * missed it does not — at any refresh rate. A fixed 20ms bar, which this
+ * was, fits 60Hz only: at 120Hz a frame could run two and a half periods
+ * and still qualify.
  *
  * Only while the camera moves. At rest a long frame costs nothing visible and
  * the only thing waiting is the content itself, so building runs at full rate
  * — a board opening fills as fast as it can.
  */
-export const FRAME_ON_TIME_MS = 20
+export const FRAME_ON_TIME_PERIODS = 1.5
 
 /** How long the camera counts as "interacting" (which paces content
- * building — see FRAME_ON_TIME_MS) after the last pan/zoom input. */
+ * building — see FRAME_ON_TIME_PERIODS) after the last pan/zoom input. */
 export const INTERACTING_TIMEOUT_MS = 250
 
 /** How long the camera must sit idle after the last pan/zoom input before
@@ -237,7 +254,7 @@ export const DRAG_THRESHOLD_PX = 4
  * Scale below which cards leave the DOM for the canvas.
  *
  * Placed where a card's content stops earning its construction: below this a
- * card is ~90px wide and its 13px body type is under 5 screen pixels, so what
+ * card is ~90px wide and its 15px body type is under 6 screen pixels, so what
  * a reader gets from it is its title and its colour — both of which a
  * rectangle and one `fillText` give for a rounding error of the cost. Above it
  * the mounted count is bounded by what a screen holds; below it the count is
@@ -286,19 +303,23 @@ export const TITLE_BLOCK_WORLD_FONT_PX = 32
 export const TITLE_BLOCK_LINE_HEIGHT = 1.25
 export const TITLE_BLOCK_WORLD_PADDING = { x: 12, y: 8 } as const
 
-/** A PDF spread's title line, in world units — spread.css's
- * `.yolo-whiteboard-spread-title` and its parts, which the overview canvas
- * draws at the same sizes so the title keeps its face below the tier. */
-export const SPREAD_TITLE_WORLD = {
-  padding: 12,
-  paddingBlock: 6,
-  gap: 8,
-  badgeFont: 12,
-  badgePadding: 6,
-  badgeHeight: 20,
-  nameFont: 16,
-  nameLineHeight: 1.5,
-} as const
+/** A card's corners, world units: styles/cards/card.css's radius — what
+ * the GPU scene and the overview canvas draw a card with too. */
+export const CARD_RADIUS = 10
+
+/** A spread's sheet's: square, a page of paper (styles/cards/spread.css). */
+export const SHEET_RADIUS = 0
+
+/** The corners `node` is drawn with, world units — by whichever hand draws
+ * it: its element, the overview canvas, the GPU scene. */
+export function cardRadius(node: Pick<BoardNode, 'type'>): number {
+  return node.type === 'pdf-page' ? SHEET_RADIUS : CARD_RADIUS
+}
+
+/** A group's frame's corners, in its element's units: an open frame's and a
+ * collapsed box's, styles/cards/group.css's — what the overview canvas draws
+ * its wash with, under the element's border. */
+export const GROUP_RADIUS = { open: 16, folded: 12 } as const
 
 /** Alpha of the colour wash over an overview card with no picture yet —
  * style.css's `.yolo-whiteboard-card-title-block` background, which is
@@ -306,12 +327,16 @@ export const SPREAD_TITLE_WORLD = {
 export const OVERVIEW_CARD_WASH_ALPHA = 0.1
 
 /** Alpha of the colour wash under an overview card's picture: a coloured
- * card's own, cards/color.css's `color-mix(… 7% …)`. */
-export const OVERVIEW_THEMED_CARD_WASH_ALPHA = 0.07
+ * card's own, cards/color.css's `--yolo-whiteboard-card-wash` (10%, and 16%
+ * on a dark sheet). */
+export const OVERVIEW_THEMED_CARD_WASH_ALPHA = {
+  light: 0.1,
+  dark: 0.16,
+} as const
 
 /** Alpha of a coloured card's border, matching the stylesheet's
- * `color-mix(in oklch, var(--yolo-whiteboard-color) 70%, transparent)`. */
-export const OVERVIEW_THEMED_BORDER_ALPHA = 0.7
+ * `color-mix(in srgb, var(--yolo-whiteboard-color) 28%, transparent)`. */
+export const OVERVIEW_THEMED_BORDER_ALPHA = 0.28
 
 /** Edge stroke weight in world units at 1:1 — style.css's
  * `.yolo-whiteboard-edge-path`, before its counter-scale. */
@@ -347,9 +372,9 @@ export const OVERVIEW_ARROW_MIN_SCREEN_PX = 4
 /** Label type size in screen pixels at 1:1, before the counter-scale below. */
 export const EDGE_LABEL_FONT_PX = 15
 
-/** The label chip's padding at 1:1, in screen pixels — the stylesheet's
- * `2px 6px`, counter-scaled the same way the type is. */
-export const EDGE_LABEL_PADDING_PX = { x: 6, y: 2 } as const
+/** The label pill's padding at 1:1, in screen pixels — the stylesheet's
+ * `2px 8px`, counter-scaled the same way the type is. */
+export const EDGE_LABEL_PADDING_PX = { x: 8, y: 2 } as const
 
 /** The stylesheet's `max-width: 17em`, in ems so it follows the type size. A
  * canvas cannot wrap the way the element does, so past this the label is
@@ -376,23 +401,28 @@ export const OVERVIEW_LABEL_MIN_FONT_PX = 6
  */
 export const EDGE_HIT_STROKE_WORLD_PX = 16
 
-/** Font size of a group's label in world units — style.css's
- * `.yolo-whiteboard-group-label`. The two must stay in step: the overview tier
- * counter-scales this value rather than replacing it. */
-export const GROUP_LABEL_WORLD_FONT_PX = 20
-
 /**
- * Screen size a group's label is held at in the overview tier, however far the
- * board is zoomed out.
+ * The smallest a node's title is shown on screen, however far the board is
+ * zoomed out (ui/canvas/nodeTitle.ts's `titleScale`): the size of its name,
+ * by how deep in groups it is — like a document's headings, a level down a
+ * size down. A title in no group is the board's; one in a group is that
+ * group's, read under its name — as large beside it, it took over from it
+ * and covered its neighbours'; and no floor at all, it could not be read
+ * where a group holds a document as large as a region. Past the last, the
+ * last.
  *
  * Everything else in the world layer shrinks with the board, which is right for
- * a card — at this zoom a card is a tile, and its title is not the point. A
- * group's label is: the whole value of an overview is seeing which region is
- * which, and a 20-unit label at 0.1 is two pixels of grey. So it is
- * counter-scaled and pinned, like a place name on a map, which stays the same
- * size whether you are looking at a city or a country.
+ * a card — far enough out a card is a tile, and its title is not the point. A
+ * title is: seeing which region is which, and which document, is what looking
+ * at a board from far away is for, and a 16-unit name at 0.1 is two pixels of
+ * grey. So it shrinks with the board until it reaches this, and stays this,
+ * like a place name on a map, which stays the same size whether you are
+ * looking at a city or a country. At every zoom, whatever draws the cards
+ * around it: held only while the overview tier lasted, it was handed back on
+ * the way out at the board's scale there — half this — and shrank by half as
+ * the board grew.
  */
-export const OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX = 12
+export const TITLE_MIN_SCREEN_PX = [12, 10, 8] as const
 
 /**
  * Dot-grid spacing in world units — the finest the lattice ever gets, and the
@@ -583,6 +613,19 @@ export const NUDGE_SHIFT_STEPS = 4
  * file write, and the board's own save is debounced downstream anyway. */
 export const EDIT_PERSIST_THROTTLE_MS = 400
 
+/** How long what an HTML card's page reported of itself — its scroll, its
+ * `localStorage` — may wait to be written to its node. A page reports on
+ * every frame it scrolls or a slider moves; each write is a save of the
+ * board, and a closing board writes what is waiting anyway (canvas.ts's
+ * `getViewData`), so this only bounds what a crash costs. */
+export const PAGE_MEMORY_WRITE_MS = 1000
+
+/** How many HTML cards keep their pages up in the overview tier (canvas.ts's
+ * `keepPagesUp`): each is a live page, and the whole board is in view down
+ * there. The number the card pool keeps hidden, for the same reason
+ * (cardRenderer.ts's WEB_FRAME_POOL_CAPACITY). */
+export const OVERVIEW_PAGES_UP = 6
+
 /**
  * How long a card takes to travel to the place an align, distribute or tidy
  * put it, and on what curve.
@@ -590,44 +633,82 @@ export const EDIT_PERSIST_THROTTLE_MS = 400
  * The host's `--yolo-anim-duration-enter` and `--yolo-anim-ease-out`, in
  * numbers, because a Web Animation cannot read a CSS custom property. The
  * host pairs `tokens/motion.css` with `tokens/motion.ts` for the same reason;
- * a module cannot import the host's, so this is the mirror — if those move,
- * move these.
+ * a module cannot import the host's, so this is the mirror, held to them by
+ * ui/crossLayer.test.ts.
  */
 export const ARRANGE_ANIMATION_MS = 220
 export const ARRANGE_ANIMATION_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
 
 /**
+ * How long a fold takes (canvas.ts's `gather`, `dealOut`) — a group
+ * collapsing into its box or opening out of it, a PDF spread into its card —
+ * on the arrangement's curve.
+ *
+ * Longer than an arrangement, and in two tempos: the frames close onto the
+ * box, or open out of it, quickly (`FOLD_FRAME_MS`), and the things they
+ * hold travel the longer way to their cells behind or ahead of them
+ * (`FOLD_TRAVEL_MS`). A fold carries many things a long way at once, and
+ * the curve settling each over a longer tail is what reads as a soft
+ * landing; the frame getting there first tells where they are going.
+ */
+export const FOLD_TRAVEL_MS = 360
+export const FOLD_FRAME_MS = 150
+
+/**
  * A PDF spread being opened deals its sheets out of the card's corner, one
  * after another in page order: each leaves this long after the one before,
  * and none later than the cap, so a long document is dealt in the same
- * breath as a short one. Sheets that mount within the window after the
- * spread opens (virtualization mounts a few per frame) are dealt too; later
- * ones, brought on screen by a pan, just appear.
+ * breath as a short one.
  */
 export const SPREAD_DEAL_STAGGER_MS = 12
 export const SPREAD_DEAL_MAX_DELAY_MS = 200
-export const SPREAD_DEAL_WINDOW_MS = 500
+
+/**
+ * How long, at most, a closed spread's copy of the page its card shows is
+ * held over the card while the card opens its file and draws
+ * (canvas.ts's `holdFoldedCard`). It goes as soon as the card has drawn —
+ * usually well inside this; the cap only keeps a card that cannot draw from
+ * being hidden behind a picture of itself.
+ */
+export const FOLD_COVER_MAX_MS = 1500
 
 /**
  * A node arriving on the board (created, pasted, restored by an undo) and one
  * leaving it (deleted, cut). The same mirror of the host's motion tokens as
- * the arrangement above: entering is `--yolo-anim-duration-enter` on the
- * ease-out curve, leaving is `--yolo-anim-duration-exit` on the ease-in one.
+ * the arrangement above: entering is the arrangement's own motion
+ * (canvas/motions.ts), leaving is `--yolo-anim-duration-exit` on the ease-in
+ * one.
  *
  * The scale is small on purpose. A card is already where it will be — the
  * motion only has to say "this is new" or "this is going", not travel — so it
  * grows out of 94% and shrinks into 96%, which reads as a settle rather than a
  * zoom.
  */
-export const NODE_ENTER_MS = 220
 export const NODE_ENTER_FROM_SCALE = 0.94
+
+/**
+ * What a drag picks up (canvas/motions.ts's `lift`): grown a little and
+ * casting a shadow, and — one card alone — tilted, as a card taken in the
+ * hand is; set back down on the arrangement's motion when it is let go.
+ *
+ * Grown at most `LIFT_SCALE`, and never more than `LIFT_GROW_MAX_SCREEN_PX`
+ * a side on screen: a group or a selection is picked up as one thing, and a
+ * few percent of something filling the screen is a lurch, not a lift. Only
+ * one card tilts, for the same reason — a group turning swings its far
+ * corners by tens of pixels.
+ *
+ * The shadow is a card's own, in its units — `0 10px 28px` at 14% black —
+ * and comes in over `LIFT_MS`, as the growth and the tilt do.
+ */
+export const LIFT_SCALE = 1.03
+export const LIFT_GROW_MAX_SCREEN_PX = 6
+export const LIFT_TILT_RAD = (-1.2 * Math.PI) / 180
+export const LIFT_MS = 160
+export const LIFT_SHADOW = { offsetY: 10, blur: 28, alpha: 0.14 } as const
+
 export const NODE_EXIT_MS = 160
 export const NODE_EXIT_TO_SCALE = 0.96
 export const NODE_EXIT_EASING = 'cubic-bezier(0.4, 0, 1, 1)'
-/** How long a node added to the board still counts as arriving. A node that
- * only mounts after this — added off screen and panned to later — is not new
- * to anyone looking at it, and appears like any other mounted card. */
-export const NODE_ENTER_WINDOW_MS = 600
 
 /**
  * The fling a pointer pan ends with: the camera keeps the velocity the hand
@@ -686,11 +767,12 @@ export const GRID_MIN_SCREEN_STEP_PX = 10
  * card is being dragged along: a card stopped by it should stop on a grid line,
  * not a step short of one.
  *
- * 4x3 is the smallest rectangle that still holds one line of 13px body text
- * with its 6px/10px padding and border — below that a card cannot show its
- * own content, which is the point at which "small" turns into "broken".
+ * 5x5 is the smallest rectangle that still holds one line of body text (15px
+ * at a 24px line) and a character of it, inside root.css's 16px/20px card
+ * inset and border — below that a card cannot show its own content, which is
+ * the point at which "small" turns into "broken".
  */
-const MIN_CARD_CELLS = Object.freeze({ w: 4, h: 3 })
+const MIN_CARD_CELLS = Object.freeze({ w: 5, h: 5 })
 
 export const MIN_CARD_SIZE = Object.freeze({
   w: GRID_WORLD_STEP_PX * MIN_CARD_CELLS.w,
@@ -731,10 +813,37 @@ export const CONNECT_SNAP_WORLD_PX = 12
  *
  * Screen rather than world: this is a statement about the pointer, which has
  * the same precision however far the board is zoomed, so the canvas divides
- * it by the scale before handing it over. 15 is Obsidian Canvas's
- * `objectSnapDistance`, and it does the same division.
+ * it by the scale before handing it over. Obsidian Canvas offers 15; at that
+ * reach a card on a busy board was nearly always within it of something, and
+ * an offer that is always open is a pull, not an offer.
  */
-export const SNAP_SCREEN_PX = 15
+export const SNAP_SCREEN_PX = 8
+
+/**
+ * How far, in screen pixels, what is dragged has to be pulled clear of a
+ * group's frame for the group to let go of it — the group it was in, or the
+ * one that has reached out for it (domain/groups.ts's `groupDropDecision`).
+ *
+ * Screen rather than world, like SNAP_SCREEN_PX: it is how far a hand pulls.
+ * Held in world units it shrank with the zoom — 91 of them are ~20px on a
+ * board zoomed out to fit, and a selection being placed beside what a group
+ * already holds slipped out of it at the first step to the side.
+ */
+export const GROUP_LEAVE_SCREEN_PX = 91
+
+/**
+ * When a drag lines up with what it nears: once the hand is looking for a
+ * place, not while it is still travelling — a card pulled onto every line it
+ * crosses on the way does not follow the hand, and a guide flashed at each is
+ * noise. Looking means slowing under `SNAP_AIM_SPEED` (screen pixels per ms,
+ * smoothed over the last few moves), or stopping for `SNAP_AIM_SETTLE_MS`
+ * at any speed; it lasts until the pointer is going faster than
+ * `SNAP_AIM_LEAVE_SPEED` again, so a hand hovering about the threshold does
+ * not catch and let go by turns.
+ */
+export const SNAP_AIM_SPEED = 0.4
+export const SNAP_AIM_LEAVE_SPEED = 0.8
+export const SNAP_AIM_SETTLE_MS = 100
 
 /**
  * Clear space between the selection toolbar and the selection it acts on, in
@@ -769,7 +878,6 @@ export const WEB_URL_PATTERN = /^https?:\/\//i
 export const CARD_SELECTED_CLASS = 'yolo-whiteboard-card-selected'
 /** The single-selected card, mirroring Obsidian Canvas's `is-focused`. */
 export const CARD_FOCUSED_CLASS = 'yolo-whiteboard-card-focused'
-export const GROUP_LABEL_CLASS = 'yolo-whiteboard-group-label'
 /** On every sheet of a spread whose title is selected: where the document
  * the selection names is on the board. */
 export const SPREAD_SHEET_OF_SELECTED_CLASS =
@@ -847,9 +955,9 @@ export const EDGE_CULLED_CLASS = 'yolo-whiteboard-edge-culled'
 // -----------------------------------------------------------------------
 
 /**
- * The tightest line box a card body can produce, in world pixels — 13px type
- * (style.css's `.yolo-whiteboard-card-body .markdown-preview-view`) at the
- * smallest line height a theme is likely to set.
+ * The tightest line box a card body can produce, in world pixels — 15px type
+ * (root.css's `--yolo-whiteboard-card-font-size`) at a line height a good
+ * deal under the 1.6 the card sets (cards/content.css).
  *
  * Deliberately an underestimate: it is the divisor that turns a card's height
  * into a *line budget*, so a value below the truth over-provisions the prefix

@@ -146,6 +146,8 @@ const runtimeHarness = () => {
     return runtime
   })
   const createCodebuddyRuntime = jest.fn(() => new TestRuntime('codebuddy'))
+  const createAntigravityRuntime = jest.fn(() => new TestRuntime('antigravity'))
+  const createOpencodeRuntime = jest.fn(() => new TestRuntime('opencode'))
   const factories: CliRuntimeFactories = {
     'claude-code': { create: createClaudeRuntime },
     codex: { create: createCodexRuntime },
@@ -154,6 +156,8 @@ const runtimeHarness = () => {
     omp: { create: createOmpRuntime },
     grok: { create: createGrokRuntime },
     codebuddy: { create: createCodebuddyRuntime },
+    antigravity: { create: createAntigravityRuntime },
+    opencode: { create: createOpencodeRuntime },
   }
   return {
     claudeRuntimes,
@@ -392,6 +396,18 @@ describe('CLI runtime coordinator', () => {
       runState: 'error',
       error: 'codex error',
     })
+  })
+
+  it('reuses the selected controller only under the requested profile', async () => {
+    const { coordinator } = await createCoordinator()
+    const scope = coordinator.createScope()
+    const work = scope.createConversationRuntime('hermes', 'work')
+
+    expect(scope.selectConversationRuntime('hermes', 'work')).toBe(work)
+
+    const defaultProfile = scope.selectConversationRuntime('hermes')
+    expect(defaultProfile).not.toBe(work)
+    expect(scope.selectConversationRuntime('hermes')).toBe(defaultProfile)
   })
 
   it('gives concurrent views shared plugin-lifetime services and isolated selections', async () => {

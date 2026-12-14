@@ -15,8 +15,20 @@ import {
   fragmentFromSelection,
   placeFragment,
 } from '../../domain/clipboard'
-import { type NodeId, isPlainText } from '../../domain/fileFormat'
-import { boardBlocks, nodesToDragWith } from '../../domain/groups'
+import { type Board, type NodeId, isPlainText } from '../../domain/fileFormat'
+import { isFolded, unfoldGroup } from '../../domain/groupFold'
+import {
+  GROUP_PADDING,
+  type GroupDrop,
+  boardBlocks,
+  draggedRoots,
+  fitGroups,
+  groupDropDecision,
+  groupParents,
+  nodesToDragWith,
+  setMembership,
+  sizeGroup,
+} from '../../domain/groups'
 import { joinNodePath, splitNodePath } from '../../domain/nodePath'
 import { moveNodes, updateNode } from '../../domain/operations'
 import {
@@ -41,8 +53,12 @@ import {
   DRAG_THRESHOLD_PX,
   GRID_MIN_SCREEN_STEP_PX,
   GRID_WORLD_STEP_PX,
+  GROUP_LEAVE_SCREEN_PX,
   MIN_CARD_SIZE,
   PLAIN_TEXT_AUTO_CLASS,
+  SNAP_AIM_LEAVE_SPEED,
+  SNAP_AIM_SETTLE_MS,
+  SNAP_AIM_SPEED,
   SNAP_SCREEN_PX,
 } from '../constants'
 
@@ -50,6 +66,8 @@ import type { CameraController } from './cameraController'
 import { nodeElementScale } from './cardContent'
 import type { CanvasCore } from './core'
 import type { EdgeLayer } from './edgeLayer'
+import { GroupDropFeedback, type GroupDropTag } from './groupDropFeedback'
+import { type HoldPointer, resizeCursor } from './pointerHold'
 import type { SnapGuideLayer } from './snapGuideLayer'
 
 const CARD_DRAGGING_CLASS = 'yolo-whiteboard-card-dragging'
@@ -166,7 +184,7 @@ export type DragGesturesDeps = Readonly<{
    */
   openOnSecondClick: (id: NodeId) => boolean
   /** The edge set changed (an Alt-drag copied edges along with its cards). */
-  rebuildEdgesSvg: () => void
+  syncEdgesSvg: () => void
   viewportCenterWorld: () => ScreenPoint
   /** Makes this the gesture in flight. */
   begin: (interaction: ResizeInteraction | CreateInteraction) => void
@@ -175,6 +193,8 @@ export type DragGesturesDeps = Readonly<{
   getLayerNodeId: () => NodeId | null
   placeLayer: (rect: CardRect) => void
   refreshLayer: () => void
+  /** What a gesture holds the pointer on, and the cursor it shows. */
+  holdPointer: HoldPointer
 }>
 
 export class DragGestures {
@@ -202,14 +222,39 @@ export class DragGestures {
   private isMacOS: boolean | null = null
   /** Makes each Alt-drag's history key its own. */
   private duplicateDrags = 0
+  /** How the pointer is moving in a drag: where it last was, when, how fast
+   * it has been going (screen px per ms, smoothed), and whether it is
+   * looking for a place to put what it carries (`aiming`). */
+  private pace: {
+    x: number
+    y: number
+    t: number
+    speed: number
+    aiming: boolean
+  } | null = null
+  /** Lines a drag up once the pointer has been still long enough. */
+  private aimTimer: number | null = null
+  /** The group a drag in progress was last shown joining, which holds on to
+   * it until it is taken clearly away (domain/groups.ts's
+   * `groupDropDecision`). */
+  private reaching: NodeId | null = null
+
+  /** What a drag shows about the groups it would change (`groupPreview`). */
+  private readonly groupFeedback: GroupDropFeedback
 
   constructor(private readonly deps: DragGesturesDeps) {
     this.core = deps.core
+    this.groupFeedback = new GroupDropFeedback(deps.core, deps.worldEl)
   }
 
   /** What the overview tier draws a moving card from; see the field. */
   get liveNodeRects(): ReadonlyMap<NodeId, CardRect> | null {
     return this.liveRects
+  }
+
+  /** The group a drag in progress has lit (./groupDropFeedback.ts). */
+  get litGroup(): NodeId | null {
+    return this.groupFeedback.lit
   }
 
   // -----------------------------------------------------------------------
@@ -274,7 +319,7 @@ export class DragGestures {
       dragging: false,
       snapCandidates: [],
     })
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    this.deps.holdPointer(e.pointerId, resizeCursor(handle))
     return true
   }
 
@@ -362,6 +407,11 @@ export class DragGestures {
   ): CardRect {
     const el = this.core.getRuntime(interaction.nodeId)?.el
     let rect = resized
+    // A group is given a range by hand, and its frame is that range and what
+    // it holds together: shown as it will be, never smaller than what it
+    // holds — and the groups round it following.
+    const frames = this.groupResizeFrames(interaction.nodeId, resized)
+    if (frames) rect = frames.get(interaction.nodeId) ?? rect
     // Its own size, which a portal at another scale draws larger or
     // smaller (cardContent.ts's `scaleNodeElement`).
     const scale = el ? nodeElementScale(el) : 1
@@ -382,12 +432,18 @@ export class DragGestures {
       el.style.width = `${rect.w / scale}px`
       el.style.height = `${rect.h / scale}px`
     }
-    const live = new Map([[interaction.nodeId, rect]])
+    const live = new Map(frames ?? [])
+    live.set(interaction.nodeId, rect)
     // As in a drag: with no element to write to, this is what the overview
     // tier draws the card being resized from.
     this.setLiveNodeRects(live)
+    if (frames) {
+      const others = new Map(frames)
+      others.delete(interaction.nodeId)
+      this.groupFeedback.show(others, null, null)
+    }
     this.deps.placeLayer(rect)
-    this.deps.edges.redrawEdgesForNodes(new Set([interaction.nodeId]), live)
+    this.deps.edges.redrawEdgesForNodes(new Set(live.keys()), live)
     return rect
   }
 
@@ -396,7 +452,16 @@ export class DragGestures {
    * would otherwise have to be told separately by every caller. */
   setLiveNodeRects(rects: ReadonlyMap<NodeId, CardRect> | null): void {
     this.liveRects = rects
-    if (!rects) this.carried = null
+    if (!rects) {
+      this.carried = null
+      this.groupFeedback.clear()
+      this.reaching = null
+      this.pace = null
+      if (this.aimTimer !== null) {
+        this.core.context.getWindow().clearTimeout(this.aimTimer)
+        this.aimTimer = null
+      }
+    }
     this.deps.onLiveRectsChange()
   }
 
@@ -414,10 +479,10 @@ export class DragGestures {
       interaction,
       this.resizedRect(interaction, e).rect,
     )
-    // A group's contents deliberately stay where they are: growing a frame is
-    // how more cards are taken in and shrinking it is how they are let go,
-    // which is only possible if resizing moves nothing (Obsidian Canvas's
-    // group resize behaves identically).
+    // A group's contents stay where they are: what is resized is the range
+    // the frame keeps by hand (fileFormat.ts's `GroupNode.bounds`), and the
+    // frame is that and its members together — never smaller than what it
+    // holds.
     //
     // Bare text given a width keeps it: its width no longer follows its
     // longest line.
@@ -428,6 +493,8 @@ export class DragGestures {
     const node = this.core.getNode(interaction.nodeId)
     const plain = isPlainText(node)
     const view = node ? this.core.portalViewOf(node.id) : null
+    // What was asked for, not the frame shown: that is the range kept.
+    const asked = this.resizedRect(interaction, e).rect
     const portalPatch =
       node && view && (rect.x !== node.x || rect.y !== node.y)
         ? {
@@ -439,11 +506,20 @@ export class DragGestures {
           }
         : {}
     this.core.applyBoardChange(
-      updateNode(
-        this.core.getBoard(),
-        interaction.nodeId,
-        plain ? { ...rect, autoWidth: undefined } : { ...rect, ...portalPatch },
-      ),
+      node?.type === 'group'
+        ? sizeGroup(
+            this.core.getBoard(),
+            interaction.nodeId,
+            asked,
+            this.core.scaleOf,
+          )
+        : updateNode(
+            this.core.getBoard(),
+            interaction.nodeId,
+            plain
+              ? { ...rect, autoWidth: undefined }
+              : { ...rect, ...portalPatch },
+          ),
     )
     // The board holds this rectangle now; the gesture's copy of it retires.
     this.setLiveNodeRects(null)
@@ -500,6 +576,14 @@ export class DragGestures {
       this.core.getRuntime(id)?.el?.classList.add(CARD_DRAGGING_CLASS)
     }
     this.carried = interaction
+    // Picked up, as one thing — and one card alone tilted in the hand
+    // (constants.ts's LIFT_TILT_RAD).
+    const [only, ...more] = interaction.ids
+    this.core.motions.lift(
+      interaction.ids,
+      this.core.getView().scale,
+      more.length === 0 && this.core.getNode(only)?.type !== 'group',
+    )
   }
 
   /**
@@ -535,16 +619,26 @@ export class DragGestures {
     const board = this.core.getBoard()
     const fragment = fragmentFromSelection(board, new Set(interaction.ids))
     if (fragment.nodes.length === 0) return
-    const { board: next } = placeFragment(
+    const { board: placed, copies } = placeFragment(
       board,
       fragment,
       boundsCenter(fragment.nodes),
     )
+    // A copy stays where its original was, and so in the group it was in:
+    // what leaves with the drag is the original.
+    const parents = groupParents(board.nodes)
+    let next = placed
+    for (const [original, copy] of copies) {
+      const parent = parents.get(original)
+      if (parent !== undefined && !copies.has(parent)) {
+        next = setMembership(next, [copy], parent)
+      }
+    }
     interaction.historyKey = `duplicate-drag-${String(++this.duplicateDrags)}`
     this.core.applyBoardChange(next, interaction.historyKey)
     this.core.recomputeVisibility()
     this.core.drainQueues()
-    if (fragment.edges.length > 0) this.deps.rebuildEdgesSvg()
+    if (fragment.edges.length > 0) this.deps.syncEdgesSvg()
   }
 
   // -----------------------------------------------------------------------
@@ -562,15 +656,15 @@ export class DragGestures {
    * have to agree exactly: recomputing from the same event is a few hundred
    * comparisons, and any drift between them would move the card on release.
    */
+  /** Where a drag would put what it carries: lined up with what it nears,
+   * and — `grid` — any axis lined up with nothing on the grid. */
   private draggedDelta(
     interaction: NodeInteraction,
     e: PointerEvent,
+    grid = true,
   ): Readonly<{ dx: number; dy: number; guides: readonly SnapGuide[] }> {
     const world = this.core.worldPointFromEvent(e)
-    const raw = {
-      dx: world.x - interaction.startWorld.x,
-      dy: world.y - interaction.startWorld.y,
-    }
+    const raw = this.rawDelta(interaction, e)
     if (!this.snappingWanted(e)) return { ...raw, guides: [] }
     const moving: CardRect[] = []
     for (const id of interaction.ids) {
@@ -595,6 +689,7 @@ export class DragGestures {
         // The board the cards would land on, put down here (canvas.ts's
         // `commitMove`).
         ...this.snapOptions(this.core.portalAtPoint(world)),
+        ...(grid ? {} : { gridStep: 0 }),
         movedX: raw.dx !== 0,
         movedY: raw.dy !== 0,
       },
@@ -693,11 +788,23 @@ export class DragGestures {
     return this.isMacOS
   }
 
+  /**
+   * Moves what a drag carries with the pointer — exactly while the pointer
+   * is travelling, lined up with what it nears once it is looking for a
+   * place (`aiming`, SNAP_AIM_SPEED). Never onto the grid on the way: that
+   * would step it from line to line for no reason the user can see, and the
+   * grid is only the board keeping tidy — the drop puts it there
+   * (`finishNode`), and setting it down from where it was held covers the
+   * few pixels between.
+   */
   private updateNodeDragPositions(
     interaction: NodeInteraction,
     e: PointerEvent,
+    still = false,
   ): void {
-    const { dx, dy, guides } = this.draggedDelta(interaction, e)
+    const { dx, dy, guides } = this.aiming(interaction, e, still)
+      ? this.draggedDelta(interaction, e, false)
+      : { ...this.rawDelta(interaction, e), guides: [] }
     this.deps.snapGuides.show(guides)
     const overrides = new Map<NodeId, CardRect>()
     for (const id of interaction.ids) {
@@ -713,14 +820,77 @@ export class DragGestures {
       const el = this.core.getRuntime(id)?.el
       if (el) el.style.translate = `${dx}px ${dy}px`
     }
+    // Frames move with what they hold, and reach for or let go of what is
+    // joining or leaving them — and edges on a frame go with it.
+    for (const [id, frame] of this.groupPreview(interaction, dx, dy, e)) {
+      overrides.set(id, frame)
+    }
     // In the overview tier those elements do not exist and this map is the
     // drag's only feedback — see `liveNodeRects`.
     this.setLiveNodeRects(overrides)
-    this.deps.edges.redrawEdgesForNodes(new Set(interaction.ids), overrides)
+    this.deps.edges.redrawEdgesForNodes(new Set(overrides.keys()), overrides)
     // The handle layer sits in the same world space as the cards but is not
     // one of them, so a drag has to carry it along explicitly.
     const dragged = overrides.get(this.deps.getLayerNodeId() ?? '')
     if (dragged) this.deps.placeLayer(dragged)
+  }
+
+  /**
+   * Whether the pointer at `e` is looking for a place to put what it
+   * carries (SNAP_AIM_SPEED): slow, or — `still` — stopped. One going too
+   * fast to be is looked at again once it has stopped for a moment.
+   */
+  private aiming(
+    interaction: NodeInteraction,
+    e: PointerEvent,
+    still: boolean,
+  ): boolean {
+    const win = this.core.context.getWindow()
+    if (this.aimTimer !== null) {
+      win.clearTimeout(this.aimTimer)
+      this.aimTimer = null
+    }
+    const last = this.pace
+    if (still) {
+      if (last) last.aiming = true
+      return true
+    }
+    const dt = last ? e.timeStamp - last.t : 0
+    const instant =
+      last && dt > 0
+        ? Math.hypot(e.clientX - last.x, e.clientY - last.y) / dt
+        : 0
+    const speed = last ? (last.speed + instant) / 2 : 0
+    // The first move says nothing about speed yet, and is a hand just
+    // setting off: not aiming — or a card dragged from where it lined up
+    // would be caught there again at once.
+    const aiming = !last
+      ? false
+      : last.aiming
+        ? speed <= SNAP_AIM_LEAVE_SPEED
+        : speed <= SNAP_AIM_SPEED
+    this.pace = { x: e.clientX, y: e.clientY, t: e.timeStamp, speed, aiming }
+    if (!aiming) {
+      this.aimTimer = win.setTimeout(() => {
+        this.aimTimer = null
+        if (this.carried === interaction) {
+          this.updateNodeDragPositions(interaction, e, true)
+        }
+      }, SNAP_AIM_SETTLE_MS)
+    }
+    return aiming
+  }
+
+  /** How far the pointer has carried a drag, as it is. */
+  private rawDelta(
+    interaction: NodeInteraction,
+    e: PointerEvent,
+  ): Readonly<{ dx: number; dy: number }> {
+    const world = this.core.worldPointFromEvent(e)
+    return {
+      dx: world.x - interaction.startWorld.x,
+      dy: world.y - interaction.startWorld.y,
+    }
   }
 
   /** A press on a card that never moved, alone — on the card itself or on
@@ -745,13 +915,21 @@ export class DragGestures {
 
     const { dx, dy } = this.draggedDelta(interaction, e)
     if (dx !== 0 || dy !== 0) {
+      const point = this.core.worldPointFromEvent(e)
       this.core.commitMove(
-        moveNodes(this.core.getBoard(), interaction.ids, dx, dy),
+        this.withDropMembership(
+          moveNodes(this.core.getBoard(), interaction.ids, dx, dy),
+          interaction.ids,
+          point,
+        ),
         interaction.ids,
-        this.core.worldPointFromEvent(e),
+        point,
         interaction.historyKey,
       )
     }
+    // Where each was held as it was let go — taken while the drag's copy of
+    // where they are is still there to say.
+    const held = this.core.motions.drop()
     // The board holds these positions now; the drag's copy of them retires.
     this.setLiveNodeRects(null)
     this.carried = null
@@ -769,6 +947,8 @@ export class DragGestures {
         el.style.top = `${card.y}px`
       }
     }
+    // Set down where the board has them now, from where they were held.
+    for (const [id, pose] of held) this.core.motions.settle(id, { from: pose })
     this.deps.edges.redrawEdgesForNodes(new Set(interaction.ids))
     this.deps.refreshLayer()
     // Dragged cards may have moved on/off screen — re-evaluate mount state
@@ -776,6 +956,178 @@ export class DragGestures {
     // (mirrors onResize()'s direct call).
     this.core.recomputeVisibility()
     this.core.drainQueues()
+  }
+
+  /**
+   * `moved` — the board with a drag's cards where it dropped them — with them
+   * in the group the drop puts them in, or out of the one they left
+   * (domain/groups.ts's `groupDropDecision`). A drop through a portal onto
+   * the board behind it is that board's business, and changes no group here.
+   */
+  private withDropMembership(
+    moved: Board,
+    ids: readonly NodeId[],
+    point: ScreenPoint,
+  ): Board {
+    const drop = this.dropDecision(moved, ids, point)
+    if (!drop) return moved
+    const roots = draggedRoots(moved.nodes, new Set(ids))
+    const target = moved.nodes.find((node) => node.id === drop.target)
+    if (!isFolded(target)) return setMembership(moved, roots, drop.target)
+    // Into a collapsed group: what it holds comes out for a moment, the
+    // dropped cards go beside it — to the right of its frame, along its top —
+    // and the group, still collapsed, puts them away with the rest when the
+    // board is settled (domain/groupFold.ts).
+    const open = unfoldGroup(moved, target.id, true)
+    const frame = open.nodes.find((node) => node.id === target.id)
+    const covered = unionRect(
+      open.nodes.filter((node) => roots.includes(node.id)).map(rectOfCard),
+    )
+    if (!frame || !covered) return moved
+    const placed = moveNodes(
+      open,
+      ids,
+      frame.x + frame.w - covered.x,
+      frame.y + GROUP_PADDING * this.core.scaleOf(target.id) - covered.y,
+    )
+    return setMembership(placed, roots, target.id)
+  }
+
+  /** What dropping `ids` at `point` — the board `moved` with them there —
+   * does to membership, or null for nothing. A drop through a portal onto
+   * the board behind it is that board's business, and changes no group here
+   * (canvas.ts's `commitMove`). */
+  private dropDecision(
+    moved: Board,
+    ids: readonly NodeId[],
+    point: ScreenPoint,
+  ): GroupDrop | null {
+    const first = ids[0]
+    if (first === undefined) return null
+    if (this.core.portalAtPoint(point) !== homePortalOf(first)) return null
+    return groupDropDecision(
+      moved,
+      new Set(ids),
+      GROUP_LEAVE_SCREEN_PX / this.core.getView().scale,
+      this.core.scaleOf,
+      this.reaching,
+    )
+  }
+
+  /**
+   * The frames of the groups a drag would change if it were put down now,
+   * by id — shown on their elements, with the group the dragged cards would
+   * be in lit and a tag saying which way they are going
+   * (./groupDropFeedback.ts). Groups the drag carries move with it and are
+   * not among them.
+   */
+  private groupPreview(
+    interaction: NodeInteraction,
+    dx: number,
+    dy: number,
+    e: PointerEvent,
+  ): ReadonlyMap<NodeId, CardRect> {
+    const board = this.core.getBoard()
+    if (!board.nodes.some((node) => node.type === 'group')) return new Map()
+    const moved = moveNodes(board, interaction.ids, dx, dy)
+    const point = this.core.worldPointFromEvent(e)
+    const moving = new Set(interaction.ids)
+    const drop = this.dropDecision(moved, interaction.ids, point)
+    this.reaching = drop && !drop.leaving ? drop.target : null
+    // A collapsed group's box stays as it is: what is dropped on it is put
+    // away, and only the box lighting up says so — the frame it came from
+    // lets go of it all the same.
+    const intoFolded = isFolded(
+      drop?.target ? this.core.getNode(drop.target) : undefined,
+    )
+    const settled = drop
+      ? setMembership(
+          moved,
+          draggedRoots(moved.nodes, moving),
+          intoFolded ? null : drop.target,
+        )
+      : moved
+    const frames = changedFrames(
+      board,
+      fitGroups(settled, this.core.scaleOf),
+      moving,
+    )
+    let tag: GroupDropTag | null = null
+    const roots = new Set(draggedRoots(moved.nodes, moving))
+    const covered = unionRect(
+      moved.nodes.filter((node) => roots.has(node.id)).map(rectOfCard),
+    )
+    if (drop && covered) {
+      const target =
+        drop.target === null ? null : this.core.getNode(drop.target)
+      const name = target?.type === 'group' ? (target.label ?? '') : ''
+      tag = {
+        leaving: drop.leaving,
+        at: { x: covered.x, y: covered.y },
+        color:
+          !drop.leaving && target?.type === 'group' ? target.color : undefined,
+        text: drop.leaving
+          ? this.core.t('group.dropOut')
+          : name
+            ? this.core.t('group.dropInto').replace('{name}', name)
+            : this.core.t('group.dropIntoUnnamed'),
+      }
+    }
+    this.groupFeedback.show(
+      frames,
+      drop
+        ? drop.leaving
+          ? null
+          : drop.target
+        : this.stayingIn(board, moving, point),
+      tag,
+    )
+    return frames
+  }
+
+  /**
+   * The group a drag that changes no membership leaves its cards in — the
+   * one they were all taken from — lit as a group they are joining is: what
+   * is lit is where they will be if let go, whether they came from there or
+   * not, so the moment they are taken far enough to leave is the moment it
+   * goes out. Null when they came from no group, or from several, or are
+   * over a portal's board, which a drop puts them on instead.
+   */
+  private stayingIn(
+    board: Board,
+    moving: ReadonlySet<NodeId>,
+    point: ScreenPoint,
+  ): NodeId | null {
+    const [first] = moving
+    if (first === undefined) return null
+    if (this.core.portalAtPoint(point) !== homePortalOf(first)) return null
+    const parents = groupParents(board.nodes)
+    const homes = new Set(
+      draggedRoots(board.nodes, moving).map((id) => parents.get(id) ?? null),
+    )
+    return homes.size === 1 ? (homes.values().next().value ?? null) : null
+  }
+
+  /**
+   * The frames a group resized to `rect` by hand would show, by id: its own
+   * — that range and what it holds together — and those of the groups round
+   * it, which follow. Null for a node that is not a group.
+   */
+  private groupResizeFrames(
+    id: NodeId,
+    rect: CardRect,
+  ): ReadonlyMap<NodeId, CardRect> | null {
+    const board = this.core.getBoard()
+    const group = this.core.getNode(id)
+    if (group?.type !== 'group') return null
+    const fitted = fitGroups(
+      sizeGroup(board, id, rect, this.core.scaleOf),
+      this.core.scaleOf,
+    )
+    const frames = new Map(changedFrames(board, fitted, new Set()))
+    const own = fitted.nodes.find((node) => node.id === id)
+    if (own) frames.set(id, rectOfCard(own))
+    return frames
   }
 
   // -- creating from the bar ----------------------------------------------
@@ -805,11 +1157,11 @@ export class DragGestures {
       dragging: false,
       snapCandidates: [],
     })
-    // Captured on the viewport rather than left on the button: the ghost is
-    // dragged across cards and over live content (an embedded page swallows
-    // pointer events), and the button must not receive the pointerup either —
-    // its click is the keyboard's alone.
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    // Held rather than left on the button: the ghost is dragged across cards
+    // and over live content (an embedded page swallows pointer events), and
+    // the button must not receive the pointerup either — its click is the
+    // keyboard's alone.
+    this.deps.holdPointer(e.pointerId, 'grabbing')
   }
 
   updateCreate(interaction: CreateInteraction, e: PointerEvent): void {
@@ -907,6 +1259,32 @@ export class DragGestures {
     if (!next.delete(id)) next.add(id)
     this.core.setSelection(Array.from(next))
   }
+}
+
+/** The groups whose frame `after` has somewhere `before` does not, but for
+ * those in `skip`, by id. */
+function changedFrames(
+  before: Board,
+  after: Board,
+  skip: ReadonlySet<NodeId>,
+): Map<NodeId, CardRect> {
+  const was = new Map(before.nodes.map((node) => [node.id, node]))
+  const frames = new Map<NodeId, CardRect>()
+  for (const node of after.nodes) {
+    if (node.type !== 'group' || skip.has(node.id)) continue
+    const old = was.get(node.id)
+    if (
+      old &&
+      old.x === node.x &&
+      old.y === node.y &&
+      old.w === node.w &&
+      old.h === node.h
+    ) {
+      continue
+    }
+    frames.set(node.id, rectOfCard(node))
+  }
+  return frames
 }
 
 /** Whether `id` is the one and only selected node. */

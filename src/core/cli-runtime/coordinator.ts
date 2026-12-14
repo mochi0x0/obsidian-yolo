@@ -2,6 +2,7 @@ import { App, FileSystemAdapter, Platform } from 'obsidian'
 
 import type { YoloSettingsLike } from '../paths/yoloManagedData'
 
+import { createAntigravityRuntimeFactory } from './antigravity/factory'
 import type { ClaudeRuntimeOptions } from './claude/factory'
 import { createClaudeRuntimeFactory } from './claude/factory'
 import { createCliChatRuntimeActions } from './cli-actions'
@@ -18,6 +19,7 @@ import {
   type CliModelCatalogSnapshot,
 } from './model-catalog'
 import { createOmpRuntimeFactory } from './omp/factory'
+import { createOpencodeRuntimeFactory } from './opencode/factory'
 import { createPiRuntimeFactory } from './pi/factory'
 import type {
   CliSessionIndexEntry,
@@ -75,7 +77,15 @@ export type CliRuntimeScope = {
   readonly chatRuntimeActions: ReturnType<typeof createCliChatRuntimeActions>
 
   resolveRuntime(runtimeId: CliRuntimeId): CliRuntime
-  selectConversationRuntime(runtimeId: CliRuntimeId): CliConversationController
+  /**
+   * The scope's selected conversation for `runtimeId`, reused only while it
+   * runs under `profileId` (see `createConversationRuntime`); otherwise a
+   * brand-new conversation under that profile becomes the selection.
+   */
+  selectConversationRuntime(
+    runtimeId: CliRuntimeId,
+    profileId?: string,
+  ): CliConversationController
   /**
    * `profileId` picks which Hermes profile (see `CliSessionRef.profileId`)
    * a brand-new conversation launches under; ignored by runtimes without a
@@ -145,6 +155,8 @@ const defaultLoadRuntimeFactories = async (
     ompFactory,
     grokFactory,
     codebuddyFactory,
+    antigravityFactory,
+    opencodeFactory,
   ] = await Promise.all([
     createClaudeRuntimeFactory(deps),
     createCodexRuntimeFactory(deps),
@@ -153,6 +165,8 @@ const defaultLoadRuntimeFactories = async (
     createOmpRuntimeFactory(deps),
     createGrokRuntimeFactory(deps),
     createCodebuddyRuntimeFactory(deps),
+    createAntigravityRuntimeFactory(deps),
+    createOpencodeRuntimeFactory(deps),
   ])
   return {
     'claude-code': claudeFactory,
@@ -162,6 +176,8 @@ const defaultLoadRuntimeFactories = async (
     omp: ompFactory,
     grok: grokFactory,
     codebuddy: codebuddyFactory,
+    antigravity: antigravityFactory,
+    opencode: opencodeFactory,
   }
 }
 
@@ -578,7 +594,7 @@ class DesktopCliRuntimeWorkspace {
 class DesktopCliRuntimeScope implements CliRuntimeScope {
   private readonly selectedControllers = new Map<
     CliRuntimeId,
-    CliConversationController
+    { controller: CliConversationController; profileId: string | undefined }
   >()
   private readonly leases = new Set<() => Promise<void>>()
   private disposed = false
@@ -606,12 +622,14 @@ class DesktopCliRuntimeScope implements CliRuntimeScope {
 
   selectConversationRuntime(
     runtimeId: CliRuntimeId,
+    profileId?: string,
   ): CliConversationController {
     this.assertActive()
-    return (
-      this.selectedControllers.get(runtimeId) ??
-      this.createConversationRuntime(runtimeId)
-    )
+    const selected = this.selectedControllers.get(runtimeId)
+    if (selected && selected.profileId === profileId) {
+      return selected.controller
+    }
+    return this.createConversationRuntime(runtimeId, profileId)
   }
 
   createConversationRuntime(
@@ -623,14 +641,14 @@ class DesktopCliRuntimeScope implements CliRuntimeScope {
       runtimeId,
       profileId,
     )
-    this.selectController(runtimeId, controller)
+    this.selectController(runtimeId, controller, profileId)
     return controller
   }
 
   selectConversationSession(ref: CliSessionRef): CliConversationController {
     this.assertActive()
     const controller = this.workspace.selectConversationSession(ref)
-    this.selectController(ref.runtimeId, controller)
+    this.selectController(ref.runtimeId, controller, ref.profileId)
     return controller
   }
 
@@ -649,7 +667,7 @@ class DesktopCliRuntimeScope implements CliRuntimeScope {
         if (!this.leases.has(release)) {
           throw new Error('CLI conversation lease is no longer held.')
         }
-        this.selectController(ref.runtimeId, controller)
+        this.selectController(ref.runtimeId, controller, ref.profileId)
         void release()
       },
       release: () => {
@@ -688,7 +706,9 @@ class DesktopCliRuntimeScope implements CliRuntimeScope {
   dispose(): Promise<void> {
     this.disposePromise ??= Promise.resolve().then(async () => {
       this.disposed = true
-      const controllers = [...this.selectedControllers.values()]
+      const controllers = [...this.selectedControllers.values()].map(
+        (selected) => selected.controller,
+      )
       this.selectedControllers.clear()
       const leases = [...this.leases]
       this.onDisposed(this)
@@ -710,11 +730,12 @@ class DesktopCliRuntimeScope implements CliRuntimeScope {
   private selectController(
     runtimeId: CliRuntimeId,
     controller: CliConversationController,
+    profileId: string | undefined,
   ): void {
-    const previous = this.selectedControllers.get(runtimeId)
+    const previous = this.selectedControllers.get(runtimeId)?.controller
     if (previous === controller) return
     this.workspace.retainConversation(controller)
-    this.selectedControllers.set(runtimeId, controller)
+    this.selectedControllers.set(runtimeId, { controller, profileId })
     if (previous) {
       void this.workspace.releaseConversation(previous).catch((error) => {
         console.error('[YOLO] Failed to release replaced CLI runtime', error)

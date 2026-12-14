@@ -1,4 +1,5 @@
 @import './tokens/motion.css';
+@import './tokens/typography.css';
 
 @import './settings/base.css';
 @import './settings/mode-segmented-control.css';
@@ -20,15 +21,20 @@
 @import './popover/index.css';
 
 @import './button.css';
+@import './scrollbar.css';
 
 @import './action-toast.css';
 @import './acknowledgement-modal.css';
 @import './yolo-icon.css';
-@import './chat/view-header-title.css';
 @import './chat/input.css';
+@import './chat/topbar.css';
 @import './chat/image-preview.css';
 @import './chat/message.css';
 @import './chat/popover.css';
+@import './chat/history.css';
+@import './chat/sidebar.css';
+@import './chat/agent-picker.css';
+@import './chat/projects.css';
 @import './chat/edit-diff.css';
 @import './chat/external-agent-card.css';
 @import './chat/subagent-card.css';
@@ -37,6 +43,7 @@
 @import './chat/new-tab-action.css';
 @import './chat/cli-chat-surface.css';
 @import './chat/runtime-badge.css';
+@import './chat/visual.css';
 
 @import './panels/continuation.css';
 @import './panels/quick-ask.css';

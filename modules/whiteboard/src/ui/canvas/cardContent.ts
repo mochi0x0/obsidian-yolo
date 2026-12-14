@@ -1,8 +1,8 @@
 // What a card is and shows of its markdown, built one way whether the card is
-// on the board (./cardRenderer.ts) or off it, having its picture taken
-// (../pictures/cardStage.ts): the same element with the same classes, the
-// same slice of its source, the same one-pass render. A picture of a card
-// built any other way would be a picture of some other card.
+// on the board (./cardRenderer.ts) or off it, read for how it looks
+// (../pictures/typesetStyle.ts): the same element with the same classes, the
+// same slice of its source, the same one-pass render. A card built any other
+// way would look like some other card.
 
 import { type BoardNode, isPlainText } from '../../domain/fileFormat'
 import { PLAIN_TEXT_AUTO_CLASS } from '../constants'
@@ -87,7 +87,9 @@ export function createCardBody(doc: Document): HTMLElement {
 
 /** What a card that does not scroll shows of `markdown`: all of it for bare
  * text, which is as tall as what it holds; otherwise as much as its height
- * shows from where it starts (`cardMarkdownWindow`). */
+ * shows from where it starts (`cardMarkdownWindow`) — the block its window
+ * starts at, and as much more as its content is moved up by
+ * (`readingOffset`). */
 export function clippedCardMarkdown(
   node: BoardNode | undefined,
   markdown: string,
@@ -97,7 +99,42 @@ export function clippedCardMarkdown(
     node && (node.type === 'text' || node.type === 'file')
       ? (node.startLine ?? 0)
       : 0
-  return cardMarkdownWindow(markdown, node?.h ?? 0, startLine)
+  return cardMarkdownWindow(
+    markdown,
+    (node?.h ?? 0) + readingOffset(node),
+    startLine,
+  )
+}
+
+/** How far down the block its window starts at a card's top edge is
+ * (fileFormat.ts's `startOffset`); 0 for bare text, which shows all of
+ * itself. */
+export function readingOffset(node: BoardNode | undefined): number {
+  if (isPlainText(node)) return 0
+  return node && (node.type === 'text' || node.type === 'file')
+    ? (node.startOffset ?? 0)
+    : 0
+}
+
+/** On a clipped render read part-way into its first block. */
+const READ_INTO_CLASS = 'yolo-whiteboard-card-read-into'
+
+/**
+ * Moves a clipped render's content up by `offset` — how far into the block
+ * its window starts at the card is read (`readingOffset`) — cut off where its
+ * top inset begins, as the GPU scene draws the same card. 0 puts it back.
+ */
+export function readClippedInto(bodyEl: HTMLElement, offset: number): void {
+  const view = bodyEl.querySelector<HTMLElement>(
+    ':scope > .markdown-preview-view',
+  )
+  if (!view) return
+  view.classList.toggle(READ_INTO_CLASS, offset > 0)
+  if (offset > 0) {
+    view.style.setProperty('--yolo-whiteboard-card-read-into', `${offset}px`)
+  } else {
+    view.style.removeProperty('--yolo-whiteboard-card-read-into')
+  }
 }
 
 /**

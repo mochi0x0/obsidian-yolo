@@ -6,14 +6,20 @@ jest.mock('../../database/json/chat/promptSnapshotStore', () => ({
 }))
 
 jest.mock('../../core/memory/memoryStore', () => ({
-  readMemoryIndexes: jest.fn(async () => ({ global: null, assistant: null })),
+  readMemoryIndexes: jest.fn(async () => ({
+    global: null,
+    assistant: null,
+    project: null,
+  })),
   resolveMemoryIndexPaths: jest.fn(() => ({
     global: 'YOLO/memory/global/MEMORY.md',
     assistant: null,
+    project: null,
   })),
   resolveMemoryDirPaths: jest.fn(() => ({
     global: 'YOLO/memory/global',
     assistant: null,
+    project: null,
   })),
 }))
 
@@ -28,6 +34,12 @@ jest.mock('../../core/skills/liteSkills', () => ({
   listLiteSkillEntries: jest.fn(async () => []),
 }))
 
+import { createDefaultAssistant } from '../../core/agent/default-assistant'
+import {
+  type AgentRunKind,
+  CHAT_RUN,
+  HEADLESS_RUN,
+} from '../../core/agent/run-kind'
 import { SystemPromptSnapshotStore } from '../../core/agent/systemPromptSnapshotStore'
 import {
   readMemoryIndexes,
@@ -39,9 +51,11 @@ import {
 } from '../../core/skills/liteSkills'
 import { readPromptSnapshotEntries } from '../../database/json/chat/promptSnapshotStore'
 import type { YoloSettings } from '../../settings/schema/setting.types'
+import type { Assistant } from '../../types/assistant.types'
 import type { ChatUserMessage } from '../../types/chat'
 import type { ChatModel } from '../../types/chat-model.types'
 import type { ContentPart, RequestMessage } from '../../types/llm/request'
+import type { ChatProject } from '../../types/project.types'
 import { ToolCallResponseStatus } from '../../types/tool-call.types'
 import { createCompleteToolCallArguments } from '../../types/tool-call.types'
 
@@ -50,6 +64,18 @@ import {
   extractMarkdownAtxHeadings,
   stripUnsupportedImages,
 } from './requestContextBuilder'
+
+/**
+ * The assistant a builder runs as in these tests: the one `settings` selects,
+ * or a blank default assistant (no instructions, no preferences).
+ */
+function assistantFor(settings?: YoloSettings): Assistant {
+  return (
+    settings?.assistants?.find(
+      (assistant) => assistant.id === settings.currentAssistantId,
+    ) ?? { ...createDefaultAssistant(), systemPrompt: '' }
+  )
+}
 
 const mockGetLiteSkillDocument = getLiteSkillDocument as jest.MockedFunction<
   typeof getLiteSkillDocument
@@ -227,7 +253,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: {
@@ -248,7 +278,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'Explain this note',
@@ -266,7 +300,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [file],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: {
@@ -300,7 +338,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: '',
@@ -338,7 +380,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [pdf, table],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'Compare these selections',
@@ -377,7 +423,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [pdf],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'What does annotation 1 mean?',
@@ -416,7 +466,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [pdf],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'Summarize this page',
@@ -449,7 +503,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [explicitFile],
       fileContents: new Map([[explicitFile.path, '# Explicit\nBody']]),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'Summarize this file',
@@ -478,7 +536,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       files: [],
       fileContents: new Map(),
     })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compilePlainUserMessagePrompt({
       prompt: 'Use the skill',
@@ -512,7 +574,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
     })
 
     const app = createMockApp({ files: [], fileContents: new Map() })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     await builder.compilePlainUserMessagePrompt({
       prompt: 'Plan a course',
@@ -548,7 +614,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
     })
 
     const app = createMockApp({ files: [], fileContents: new Map() })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     await builder.compileUserMessagePrompt({
       message: {
@@ -586,7 +656,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
     })
 
     const app = createMockApp({ files: [], fileContents: new Map() })
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     await builder.compilePlainUserMessagePrompt({
       prompt: 'Use the skill',
@@ -641,7 +715,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       frontmatters,
     })
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: createUserMessage([
@@ -700,7 +778,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       fileContents,
     })
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: createUserMessage([
@@ -731,7 +813,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       fileContents,
     })
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: createUserMessage([{ type: 'file', file: explicitFile }]),
@@ -766,7 +852,11 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
       ]),
     })
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const result = await builder.compileUserMessagePrompt({
       message: createUserMessage([{ type: 'file', file: explicitFile }]),
@@ -807,6 +897,7 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
           mentionContextMode: 'full',
         },
       } as unknown as YoloSettings,
+      assistantFor(settings),
     )
 
     const result = await builder.compileUserMessagePrompt({
@@ -858,6 +949,7 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
           mentionContextMode: 'full',
         },
       } as unknown as YoloSettings,
+      assistantFor(settings),
     )
 
     const result = await builder.compileUserMessagePrompt({
@@ -889,6 +981,7 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
           mentionContextMode: 'full',
         },
       } as unknown as YoloSettings,
+      assistantFor(settings),
     )
 
     const result = await builder.compileUserMessagePrompt({
@@ -929,6 +1022,7 @@ describe('RequestContextBuilder compileUserMessagePrompt', () => {
           mentionContextMode: 'full',
         },
       } as unknown as YoloSettings,
+      assistantFor(settings),
       {
         resolveModuleFileTextRenderer: (extension) =>
           extension === 'yoloboard'
@@ -981,13 +1075,18 @@ describe('RequestContextBuilder generateRequestMessages', () => {
         },
       },
     } as unknown as ReturnType<typeof createMockApp>
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
     const compileSpy = jest.spyOn(builder, 'compileUserMessagePrompt')
     mockReadPromptSnapshotEntries.mockResolvedValueOnce({
       'historical-hash': 'frozen historical skill prompt',
     })
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: [
         {
           role: 'user',
@@ -1049,9 +1148,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
         },
       },
     } as unknown as ReturnType<typeof createMockApp>
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: [
         {
           role: 'user',
@@ -1124,9 +1228,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: [
         {
           role: 'user',
@@ -1261,9 +1370,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1372,9 +1486,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1454,9 +1573,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1516,9 +1640,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1589,9 +1718,14 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1702,7 +1836,11 @@ describe('RequestContextBuilder generateRequestMessages', () => {
       },
     } as unknown as ReturnType<typeof createMockApp>
 
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
 
     // Build 34 messages (17 user + 17 assistant alternating), first user is the one we track
     const historyMessages: Parameters<
@@ -1727,6 +1865,7 @@ describe('RequestContextBuilder generateRequestMessages', () => {
     }
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: historyMessages,
       hasTools: false,
@@ -1798,9 +1937,16 @@ describe('RequestContextBuilder project instructions injection', () => {
   async function buildSystemContent(
     app: ReturnType<typeof makeApp>,
     settings: YoloSettings,
+    project?: ChatProject,
   ): Promise<string> {
-    const builder = new RequestContextBuilder(app as never, settings)
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
     const requestMessages = await builder.generateRequestMessages({
+      project,
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1863,6 +2009,60 @@ describe('RequestContextBuilder project instructions injection', () => {
     // not as the first thing in the system message.
     const projectIdx = content.indexOf('project instructions in the vault')
     expect(projectIdx).toBeGreaterThan(0)
+  })
+
+  it('inside a project, always reads project instructions even when the assistant disables them', async () => {
+    const app = makeApp(new Map([['AGENTS.md', 'rule from agents']]))
+    const settings = {
+      ...baseSettings,
+      currentAssistantId: 'a-1',
+      assistants: [
+        {
+          id: 'a-1',
+          name: 'Disabled',
+          systemPrompt: '',
+          enableProjectInstructions: false,
+        },
+      ],
+    } as unknown as YoloSettings
+    const content = await buildSystemContent(app, settings, {
+      id: 'p-1',
+      name: 'Thesis',
+      workspaceScope: { enabled: false, include: [], exclude: [] },
+      createdAt: 0,
+      updatedAt: 0,
+    })
+    expect(content).toContain('## Project instructions: AGENTS.md')
+    expect(content).toContain('rule from agents')
+  })
+
+  it("inside a project, the project's workspace scope replaces the assistant's", async () => {
+    const app = makeApp(new Map())
+    const settings = {
+      ...baseSettings,
+      currentAssistantId: 'a-1',
+      assistants: [
+        {
+          id: 'a-1',
+          name: 'Scoped',
+          systemPrompt: '',
+          workspaceScope: {
+            enabled: true,
+            include: ['assistant-only/'],
+            exclude: [],
+          },
+        },
+      ],
+    } as unknown as YoloSettings
+    const content = await buildSystemContent(app, settings, {
+      id: 'p-1',
+      name: 'Thesis',
+      workspaceScope: { enabled: true, include: ['thesis/'], exclude: [] },
+      createdAt: 0,
+      updatedAt: 0,
+    })
+    expect(content).toContain('thesis/')
+    expect(content).not.toContain('assistant-only/')
   })
 
   it('omits project instructions when current assistant disables it explicitly', async () => {
@@ -1964,9 +2164,14 @@ describe('RequestContextBuilder generateRequestMessages stamped context', () => 
       : String(content)
 
   it('sends the context stamped on a user message after its content', async () => {
-    const builder = new RequestContextBuilder(makeApp() as never, baseSettings)
+    const builder = new RequestContextBuilder(
+      makeApp() as never,
+      baseSettings,
+      assistantFor(baseSettings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -1998,9 +2203,14 @@ describe('RequestContextBuilder generateRequestMessages stamped context', () => 
   // message that the next request would drop.
   it('keeps stamped context on its own message during a tool loop', async () => {
     const emptyArgs = createCompleteToolCallArguments({ value: {} })
-    const builder = new RequestContextBuilder(makeApp() as never, baseSettings)
+    const builder = new RequestContextBuilder(
+      makeApp() as never,
+      baseSettings,
+      assistantFor(baseSettings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -2081,7 +2291,9 @@ describe('RequestContextBuilder native reply replay', () => {
         chatOptions: {},
         skills: {},
       } as unknown as YoloSettings,
+      assistantFor(),
     ).generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -2286,8 +2498,13 @@ describe('parseToolMessage document hoisting', () => {
     toolName: string,
     contentParts: ContentPart[],
   ) => {
-    const builder = new RequestContextBuilder(mockApp as never, mockSettings)
+    const builder = new RequestContextBuilder(
+      mockApp as never,
+      mockSettings,
+      assistantFor(mockSettings),
+    )
     return builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -2553,17 +2770,20 @@ describe('RequestContextBuilder system prompt freezing', () => {
   }
 
   afterAll(() => {
-    memMock.mockResolvedValue({ global: null, assistant: null })
+    memMock.mockResolvedValue({ global: null, assistant: null, project: null })
   })
 
   it('does not include skill loading guidance in generic tool instructions', async () => {
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+    )
 
-    memMock.mockResolvedValue({ global: null, assistant: null })
+    memMock.mockResolvedValue({ global: null, assistant: null, project: null })
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-no-skills',
@@ -2585,11 +2805,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
   })
 
   it('requires Obsidian-compatible math delimiters', async () => {
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+    )
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-math-format',
@@ -2623,11 +2846,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
         },
       ],
     } as unknown as YoloSettings
-    const builder = new RequestContextBuilder(makeApp(), settings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      settings,
+      assistantFor(settings),
+    )
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-workspace-scope',
@@ -2664,11 +2890,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
         },
       ],
     } as unknown as YoloSettings
-    const builder = new RequestContextBuilder(makeApp(), settings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      settings,
+      assistantFor(settings),
+    )
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-workspace-exclude-only',
@@ -2705,11 +2934,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
         },
       ],
     } as unknown as YoloSettings
-    const builder = new RequestContextBuilder(makeApp(), settings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      settings,
+      assistantFor(settings),
+    )
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-workspace-unrestricted',
@@ -2722,14 +2954,19 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('refreshes the frozen prompt when on-demand tool availability changes', async () => {
     const store = new SystemPromptSnapshotStore()
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
 
-    memMock.mockResolvedValue({ global: null, assistant: null })
+    memMock.mockResolvedValue({ global: null, assistant: null, project: null })
 
     const withoutOnDemand = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-on-demand',
@@ -2740,6 +2977,7 @@ describe('RequestContextBuilder system prompt freezing', () => {
     expect(getSystemContent(withoutOnDemand)).not.toContain('ON-DEMAND')
 
     const withOnDemand = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-on-demand',
@@ -2753,11 +2991,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
   })
 
   it('always includes the authoritative tool policy', async () => {
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+    )
 
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-tool-policy',
@@ -2777,14 +3018,18 @@ describe('RequestContextBuilder system prompt freezing', () => {
     pathsMock.mockReturnValue({
       global: 'Custom/memory/global',
       assistant: 'Custom/memory/Scoped agent',
+      project: null,
     })
-    memMock.mockResolvedValue({ global: null, assistant: null })
+    memMock.mockResolvedValue({ global: null, assistant: null, project: null })
 
     try {
-      const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-        includeSkills: false,
-      })
+      const builder = new RequestContextBuilder(
+        makeApp(),
+        baseSettings,
+        assistantFor(baseSettings),
+      )
       const messages = await builder.generateRequestMessages({
+        runKind: CHAT_RUN,
         messages: userMessages,
         model,
         conversationId: 'conv-memory-rules',
@@ -2803,16 +3048,66 @@ describe('RequestContextBuilder system prompt freezing', () => {
       pathsMock.mockReturnValue({
         global: 'YOLO/memory/global',
         assistant: null,
+        project: null,
+      })
+    }
+  })
+
+  it('names the project memory directory and injects its index inside a project', async () => {
+    const pathsMock = jest.mocked(resolveMemoryDirPaths)
+    pathsMock.mockReturnValue({
+      global: 'YOLO/memory/global',
+      assistant: 'YOLO/memory/Scoped agent',
+      project: 'YOLO/memory/projects/Thesis',
+    })
+    memMock.mockResolvedValue({
+      global: null,
+      assistant: null,
+      project: 'PROJECT_MEMORY',
+    })
+
+    try {
+      const builder = new RequestContextBuilder(
+        makeApp(),
+        baseSettings,
+        assistantFor(baseSettings),
+      )
+      const messages = await builder.generateRequestMessages({
+        runKind: CHAT_RUN,
+        messages: userMessages,
+        model,
+        conversationId: 'conv-memory-project',
+        systemPromptSnapshotMode: 'create',
+      })
+
+      const systemContent = getSystemContent(messages)
+      expect(systemContent).toContain('<project>\nPROJECT_MEMORY\n</project>')
+      expect(systemContent).toContain(
+        '`YOLO/memory/projects/Thesis/` only to this project',
+      )
+    } finally {
+      pathsMock.mockReturnValue({
+        global: 'YOLO/memory/global',
+        assistant: null,
+        project: null,
+      })
+      memMock.mockResolvedValue({
+        global: null,
+        assistant: null,
+        project: null,
       })
     }
   })
 
   it('omits the assistant location from memory rules when no assistant is active', async () => {
-    memMock.mockResolvedValue({ global: null, assistant: null })
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-    })
+    memMock.mockResolvedValue({ global: null, assistant: null, project: null })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+    )
     const messages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-memory-rules-global-only',
@@ -2828,15 +3123,24 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('freezes memory in the system prompt for the conversation lifetime (create mode)', async () => {
     const store = new SystemPromptSnapshotStore()
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
 
-    memMock.mockResolvedValue({ global: 'MEM_V1', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V1',
+      assistant: null,
+      project: null,
+    })
     memMock.mockClear()
 
     const first = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2845,9 +3149,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
     expect(getSystemContent(first)).toContain('MEM_V1')
 
     // MEMORY.md is rewritten mid-conversation (e.g. an fs_write tool call).
-    memMock.mockResolvedValue({ global: 'MEM_V2', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V2',
+      assistant: null,
+      project: null,
+    })
 
     const second = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2860,6 +3169,7 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
     // A fresh conversation picks up the latest memory.
     const other = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-2',
@@ -2871,16 +3181,25 @@ describe('RequestContextBuilder system prompt freezing', () => {
   it('refreshes on the next real request after an external prompt source change', async () => {
     const store = new SystemPromptSnapshotStore()
     let revision = 0
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-      getPromptSourceRevision: () => revision,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+        getPromptSourceRevision: () => revision,
+      },
+    )
 
-    memMock.mockResolvedValue({ global: 'MEM_V1', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V1',
+      assistant: null,
+      project: null,
+    })
     memMock.mockClear()
 
     const first = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2889,9 +3208,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
     expect(getSystemContent(first)).toContain('MEM_V1')
 
     revision += 1
-    memMock.mockResolvedValue({ global: 'MEM_EXTERNAL', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_EXTERNAL',
+      assistant: null,
+      project: null,
+    })
 
     const second = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2904,15 +3228,24 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('refreshes memory in the system prompt after conversation compaction', async () => {
     const store = new SystemPromptSnapshotStore()
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
 
-    memMock.mockResolvedValue({ global: 'MEM_BEFORE_COMPACT', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_BEFORE_COMPACT',
+      assistant: null,
+      project: null,
+    })
     memMock.mockClear()
 
     const beforeCompact = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2920,9 +3253,14 @@ describe('RequestContextBuilder system prompt freezing', () => {
     })
     expect(getSystemContent(beforeCompact)).toContain('MEM_BEFORE_COMPACT')
 
-    memMock.mockResolvedValue({ global: 'MEM_AFTER_COMPACT', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_AFTER_COMPACT',
+      assistant: null,
+      project: null,
+    })
 
     const afterMemoryWrite = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2934,6 +3272,7 @@ describe('RequestContextBuilder system prompt freezing', () => {
     )
 
     const afterCompact = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2951,13 +3290,18 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('refreshes the snapshot when a prompt-relevant setting changes', async () => {
     const store = new SystemPromptSnapshotStore()
-    memMock.mockResolvedValue({ global: 'MEM', assistant: null })
+    memMock.mockResolvedValue({ global: 'MEM', assistant: null, project: null })
 
-    const builderA = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builderA = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
     const a = await builderA.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2970,9 +3314,11 @@ describe('RequestContextBuilder system prompt freezing', () => {
     const builderB = new RequestContextBuilder(
       makeApp(),
       { ...baseSettings, systemPrompt: 'CUSTOM_SP' } as unknown as YoloSettings,
-      { includeSkills: false, systemPromptSnapshotStore: store },
+      assistantFor(baseSettings),
+      { systemPromptSnapshotStore: store },
     )
     const b = await builderB.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2983,13 +3329,18 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('injects runtime mode prompt and refreshes when it changes', async () => {
     const store = new SystemPromptSnapshotStore()
-    memMock.mockResolvedValue({ global: 'MEM', assistant: null })
+    memMock.mockResolvedValue({ global: 'MEM', assistant: null, project: null })
 
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
     const ask = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -2999,6 +3350,7 @@ describe('RequestContextBuilder system prompt freezing', () => {
     expect(getSystemContent(ask)).toContain('Ask mode prompt')
 
     const agent = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -3009,13 +3361,22 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('does NOT refresh the snapshot for a setting that never reaches the system prompt', async () => {
     const store = new SystemPromptSnapshotStore()
-    memMock.mockResolvedValue({ global: 'MEM_V1', assistant: null })
-
-    const builderA = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
+    memMock.mockResolvedValue({
+      global: 'MEM_V1',
+      assistant: null,
+      project: null,
     })
+
+    const builderA = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
     const a = await builderA.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -3025,7 +3386,11 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
     // Memory changes AND an unrelated, non-system setting (chatOptions) changes.
     // The fingerprint must be unchanged, so the frozen V1 snapshot is kept.
-    memMock.mockResolvedValue({ global: 'MEM_V2', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V2',
+      assistant: null,
+      project: null,
+    })
     const builderB = new RequestContextBuilder(
       makeApp(),
       {
@@ -3035,9 +3400,11 @@ describe('RequestContextBuilder system prompt freezing', () => {
           mentionContextMode: 'full',
         },
       } as unknown as YoloSettings,
-      { includeSkills: false, systemPromptSnapshotStore: store },
+      assistantFor(baseSettings),
+      { systemPromptSnapshotStore: store },
     )
     const b = await builderB.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -3049,13 +3416,22 @@ describe('RequestContextBuilder system prompt freezing', () => {
 
   it('reuse mode never freezes ahead of the real request', async () => {
     const store = new SystemPromptSnapshotStore()
-    const builder = new RequestContextBuilder(makeApp(), baseSettings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp(),
+      baseSettings,
+      assistantFor(baseSettings),
+      {
+        systemPromptSnapshotStore: store,
+      },
+    )
 
-    memMock.mockResolvedValue({ global: 'MEM_V1', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V1',
+      assistant: null,
+      project: null,
+    })
     const estimate = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -3064,8 +3440,13 @@ describe('RequestContextBuilder system prompt freezing', () => {
     expect(getSystemContent(estimate)).toContain('MEM_V1')
 
     // The estimate must not have frozen V1: the real request sees current memory.
-    memMock.mockResolvedValue({ global: 'MEM_V2', assistant: null })
+    memMock.mockResolvedValue({
+      global: 'MEM_V2',
+      assistant: null,
+      project: null,
+    })
     const real = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       messages: userMessages,
       model,
       conversationId: 'conv-1',
@@ -3146,6 +3527,7 @@ describe('RequestContextBuilder ChatContextPolicy (module chat modes)', () => {
     memMock.mockImplementation(async ({ assistantId }) => ({
       global: 'GLOBAL_MEMORY',
       assistant: assistantId ? 'ASSISTANT_MEMORY' : null,
+      project: null,
     }))
   })
 
@@ -3160,11 +3542,16 @@ describe('RequestContextBuilder ChatContextPolicy (module chat modes)', () => {
       store?: SystemPromptSnapshotStore
     },
   ): Promise<string> {
-    const builder = new RequestContextBuilder(makeApp() as never, settings, {
-      includeSkills: false,
-      systemPromptSnapshotStore: opts.store,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp() as never,
+      settings,
+      assistantFor(settings),
+      {
+        systemPromptSnapshotStore: opts.store,
+      },
+    )
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -3340,11 +3727,14 @@ describe('RequestContextBuilder module chat mode skill scope', () => {
   })
 
   it('passes { moduleChatModeId } scope to listLiteSkillEntries for a module chat mode run', async () => {
-    const builder = new RequestContextBuilder(makeApp() as never, settings, {
-      includeSkills: true,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp() as never,
+      settings,
+      assistantFor(settings),
+    )
 
     await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -3377,10 +3767,11 @@ describe('RequestContextBuilder module chat mode skill scope', () => {
         currentAssistantId: 'agent-1',
         assistants: [{ id: 'agent-1', name: 'Agent' }],
       } as unknown as YoloSettings,
-      { includeSkills: true },
+      { id: 'agent-1', name: 'Agent' } as unknown as Assistant,
     )
 
     await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -3401,29 +3792,6 @@ describe('RequestContextBuilder module chat mode skill scope', () => {
     )
   })
 
-  it('calls listLiteSkillEntries at all only when an assistant is selected (built-in mode, no assistant)', async () => {
-    const builder = new RequestContextBuilder(makeApp() as never, settings, {
-      includeSkills: true,
-    })
-
-    await builder.generateRequestMessages({
-      systemPromptSnapshotMode: 'create',
-      messages: [
-        {
-          role: 'user',
-          id: 'u1',
-          content: null,
-          promptContent: 'hi',
-          mentionables: [],
-        },
-      ],
-      model,
-      conversationId: 'conv-builtin-skills-no-assistant',
-    })
-
-    expect(mockListLiteSkillEntries).not.toHaveBeenCalled()
-  })
-
   it('renders a mode-scoped skill into <available_skills>', async () => {
     mockListLiteSkillEntries.mockResolvedValue([
       {
@@ -3434,11 +3802,14 @@ describe('RequestContextBuilder module chat mode skill scope', () => {
         isReadOnly: true,
       },
     ])
-    const builder = new RequestContextBuilder(makeApp() as never, settings, {
-      includeSkills: true,
-    })
+    const builder = new RequestContextBuilder(
+      makeApp() as never,
+      settings,
+      assistantFor(settings),
+    )
 
     const requestMessages = await builder.generateRequestMessages({
+      runKind: CHAT_RUN,
       systemPromptSnapshotMode: 'create',
       messages: [
         {
@@ -3459,5 +3830,177 @@ describe('RequestContextBuilder module chat mode skill scope', () => {
     const content = typeof system?.content === 'string' ? system.content : ''
     expect(content).toContain('<available_skills>')
     expect(content).toContain('name: outline-skill')
+  })
+})
+
+describe('RequestContextBuilder run kind', () => {
+  const app = {
+    metadataCache: { getFileCache: jest.fn(() => null) },
+    vault: {
+      adapter: {
+        exists: jest.fn().mockResolvedValue(false),
+        read: jest.fn().mockResolvedValue(''),
+      },
+      cachedRead: jest.fn().mockResolvedValue(''),
+      getFileByPath: jest.fn(() => null),
+      getFolderByPath: jest.fn(() => null),
+      getMarkdownFiles: jest.fn(() => []),
+    },
+  }
+  const model = {
+    provider: 'openai',
+    model: 'gpt-test',
+    name: 'gpt-test',
+  } as never
+  const settings = {
+    systemPrompt: 'Global instructions',
+    currentAssistantId: undefined,
+    assistants: [],
+    chatOptions: {
+      includeCurrentFileContent: false,
+      mentionContextMode: 'light',
+    },
+    skills: {},
+  } as unknown as YoloSettings
+  const messages = [
+    {
+      role: 'user' as const,
+      id: 'u1',
+      content: null,
+      promptContent: 'hi',
+      mentionables: [],
+    },
+  ]
+
+  it.each(['caller-prompt', 'subagent'] as const)(
+    'a %s run sends only its own system prompt, skipping section assembly',
+    async (kind) => {
+      const builder = new RequestContextBuilder(
+        app as never,
+        settings,
+        assistantFor(settings),
+      )
+      const requestMessages = await builder.generateRequestMessages({
+        runKind: { kind, systemPrompt: '  Caller prompt  ' },
+        systemPromptSnapshotMode: 'create',
+        messages,
+        model,
+        conversationId: `conv-${kind}`,
+      })
+
+      expect(requestMessages[0]).toEqual({
+        role: 'system',
+        content: 'Caller prompt',
+      })
+    },
+  )
+
+  it('a headless run assembles the same sections as a chat run', async () => {
+    const assemble = async (runKind: AgentRunKind) => {
+      const builder = new RequestContextBuilder(
+        app as never,
+        settings,
+        assistantFor(settings),
+      )
+      const requestMessages = await builder.generateRequestMessages({
+        runKind,
+        systemPromptSnapshotMode: 'create',
+        messages,
+        model,
+        conversationId: `conv-${runKind.kind}`,
+      })
+      return requestMessages[0]?.content
+    }
+
+    const chat = await assemble(CHAT_RUN)
+    expect(chat).toContain('Global instructions')
+    expect(await assemble(HEADLESS_RUN)).toEqual(chat)
+  })
+})
+
+describe('RequestContextBuilder interactive visuals', () => {
+  const app = {
+    metadataCache: { getFileCache: jest.fn(() => null) },
+    vault: {
+      adapter: {
+        exists: jest.fn().mockResolvedValue(false),
+        read: jest.fn().mockResolvedValue(''),
+      },
+      cachedRead: jest.fn().mockResolvedValue(''),
+      getFileByPath: jest.fn(() => null),
+      getFolderByPath: jest.fn(() => null),
+      getMarkdownFiles: jest.fn(() => []),
+    },
+  }
+  const model = { provider: 'openai', model: 'm', name: 'm' } as never
+  const baseSettings = {
+    systemPrompt: '',
+    currentAssistantId: undefined,
+    assistants: [],
+    chatOptions: {
+      includeCurrentFileContent: false,
+      mentionContextMode: 'light',
+    },
+    skills: {},
+  } as unknown as YoloSettings
+  const visualizeSkill = {
+    name: 'visualize',
+    description: 'Authoring guide for `yolo-visual` blocks.',
+    mode: 'lazy',
+    path: 'builtin://skills/visualize.md',
+    isReadOnly: true,
+  }
+
+  beforeEach(() => {
+    mockListLiteSkillEntries.mockReset()
+    mockListLiteSkillEntries.mockResolvedValue([visualizeSkill] as never)
+  })
+
+  const systemPrompt = async (
+    runKind: AgentRunKind,
+    settings: YoloSettings = baseSettings,
+  ) => {
+    const builder = new RequestContextBuilder(
+      app as never,
+      settings,
+      assistantFor(settings),
+    )
+    const messages = await builder.generateRequestMessages({
+      runKind,
+      systemPromptSnapshotMode: 'create',
+      messages: [
+        {
+          role: 'user',
+          id: 'u1',
+          content: null,
+          promptContent: 'hi',
+          mentionables: [],
+        },
+      ],
+      model,
+      conversationId: `conv-${runKind.kind}`,
+    })
+    const content = messages[0]?.content
+    return typeof content === 'string' ? content : ''
+  }
+
+  it('tells a chat run about visuals and lists the visualize skill', async () => {
+    const content = await systemPrompt(CHAT_RUN)
+    expect(content).toContain('<interactive_visuals>')
+    expect(content).toContain('name: visualize')
+  })
+
+  it('keeps visuals and the visualize skill out of a headless run', async () => {
+    const content = await systemPrompt(HEADLESS_RUN)
+    expect(content).not.toContain('<interactive_visuals>')
+    expect(content).not.toContain('name: visualize')
+  })
+
+  it('stops telling the model about visuals once the skill is turned off', async () => {
+    const content = await systemPrompt(CHAT_RUN, {
+      ...baseSettings,
+      skills: { disabledSkillIds: ['visualize'] },
+    } as YoloSettings)
+    expect(content).not.toContain('<interactive_visuals>')
   })
 })

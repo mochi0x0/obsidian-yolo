@@ -1,6 +1,11 @@
 import { Platform } from 'obsidian'
 
 import {
+  isChatMode,
+  normalizePersistedChatMode,
+  yoloPreferencePatch,
+} from '../../../core/agent/chat-mode'
+import {
   CHAT_MODES,
   availableBuiltinChatModes,
   isModuleChatMode,
@@ -12,18 +17,11 @@ import {
   CLAUDE_CODE_CHAT_MODES,
   CODEX_CHAT_MODES,
   type ModuleChatModeOption,
-  chatModeForSave,
-  isChatMode,
   isYoloModeActive,
   narrowToMentionChatMode,
-  normalizePersistedChatMode,
-  readYoloPreference,
   resolveEffectiveChatMode,
   resolveVisibleModuleModeOptions,
-  resolveYoloByMode,
   shouldShowYoloToggle,
-  yoloPreferenceKeyForMode,
-  yoloPreferencePatch,
 } from './ChatModeSelect'
 
 /**
@@ -107,23 +105,6 @@ describe('isToolChatMode', () => {
 })
 
 describe('per-mode YOLO preference', () => {
-  it('routes Max to its own field and leaves every other mode on the Agent field', () => {
-    expect(yoloPreferenceKeyForMode('max')).toBe('maxYoloEnabled')
-    expect(yoloPreferenceKeyForMode('agent')).toBe('agentYoloEnabled')
-    expect(yoloPreferenceKeyForMode('ask')).toBe('agentYoloEnabled')
-    expect(yoloPreferenceKeyForMode('module:learning:chat')).toBe(
-      'agentYoloEnabled',
-    )
-  })
-
-  it('reads the field belonging to the mode, not whichever one is set', () => {
-    const stored = { agentYoloEnabled: false, maxYoloEnabled: true }
-    expect(readYoloPreference(stored, 'agent')).toBe(false)
-    expect(readYoloPreference(stored, 'max')).toBe(true)
-    expect(readYoloPreference(null, 'max')).toBeUndefined()
-    expect(readYoloPreference({}, 'agent')).toBeUndefined()
-  })
-
   it('patches only the current mode, so switching modes cannot overwrite the other profile', () => {
     expect(yoloPreferencePatch('max', true)).toEqual({ maxYoloEnabled: true })
     expect(yoloPreferencePatch('agent', false)).toEqual({
@@ -133,54 +114,6 @@ describe('per-mode YOLO preference', () => {
       agentYoloEnabled: true,
       ...yoloPreferencePatch('max', true),
     }).toEqual({ agentYoloEnabled: true, maxYoloEnabled: true })
-  })
-})
-
-describe('resolveYoloByMode', () => {
-  it('gives each card its own state, so one profile never renders under the other label', () => {
-    expect(
-      resolveYoloByMode(
-        'agent',
-        true,
-        { maxYoloEnabled: false },
-        { agentYoloEnabled: false, maxYoloEnabled: true },
-      ),
-    ).toEqual({ agent: true, max: false })
-  })
-
-  it('takes the selected mode from the live flag the runtime reads, not from storage', () => {
-    // The conversation override still says false — the card must follow the
-    // snapshot the run is actually using, or the ∞ badge would lie.
-    expect(
-      resolveYoloByMode(
-        'max',
-        true,
-        { maxYoloEnabled: false },
-        { maxYoloEnabled: false },
-      ),
-    ).toEqual({ agent: false, max: true })
-  })
-
-  it('resolves the unselected mode override-first, then the global default', () => {
-    expect(
-      resolveYoloByMode('agent', false, { maxYoloEnabled: true }, {}),
-    ).toEqual({ agent: false, max: true })
-    expect(
-      resolveYoloByMode('agent', false, null, { maxYoloEnabled: true }),
-    ).toEqual({ agent: false, max: true })
-    expect(resolveYoloByMode('agent', false, null, null)).toEqual({
-      agent: false,
-      max: false,
-    })
-  })
-
-  it('reads both cards from storage when the selected mode owns no profile (Ask, Plan, module modes)', () => {
-    const stored = { agentYoloEnabled: true, maxYoloEnabled: true }
-    // `activeYoloEnabled` describes no card here, so it must not leak into one.
-    expect(resolveYoloByMode('ask', false, null, stored)).toEqual({
-      agent: true,
-      max: true,
-    })
   })
 })
 
@@ -355,14 +288,5 @@ describe('resolveEffectiveChatMode', () => {
     expect(
       resolveEffectiveChatMode('module:learning:chat', [availableEntry]),
     ).toBe('module:learning:chat')
-  })
-})
-
-describe('chatModeForSave', () => {
-  it('always returns the persisted value verbatim — the write-back discipline is enforced by call sites always passing persistedChatMode, never an effective/downgraded value', () => {
-    expect(chatModeForSave('ask')).toBe('ask')
-    expect(chatModeForSave('agent')).toBe('agent')
-    expect(chatModeForSave('max')).toBe('max')
-    expect(chatModeForSave('module:learning:chat')).toBe('module:learning:chat')
   })
 })

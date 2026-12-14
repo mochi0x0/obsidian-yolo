@@ -12,6 +12,8 @@
 import {
   type BoardNode,
   type FileNode,
+  type GroupNode,
+  type GroupStash,
   type NodeId,
   isPlainText,
 } from '../../domain/fileFormat'
@@ -26,14 +28,12 @@ import { isSpreadTitle } from '../../domain/spread'
 import type { AnnotationLease } from '../../host/annotationStore'
 import {
   ARRANGE_ANIMATION_EASING,
+  ARRANGE_ANIMATION_MS,
   CARD_BODY_LIVE_CLASS,
   CARD_BODY_SCROLLS_CLASS,
   CARD_FOCUSED_CLASS,
   CARD_HANDOFF_CLASS,
   CARD_SELECTED_CLASS,
-  GROUP_LABEL_CLASS,
-  NODE_ENTER_FROM_SCALE,
-  NODE_ENTER_MS,
   NODE_EXIT_EASING,
   NODE_EXIT_MS,
   NODE_EXIT_TO_SCALE,
@@ -44,6 +44,7 @@ import {
 import { type PdfPageLabels, nodeTitleText } from '../lod'
 import type { PdfDrawQueue } from '../pdf/drawQueue'
 import {
+  type PagePicture,
   PdfReader,
   type ReaderAnnotationEvents,
   type ReaderPassageMark,
@@ -58,10 +59,33 @@ import {
   createCardBody,
   createNodeElement,
   nodeElementScale,
+  readClippedInto,
+  readingOffset,
   renderClippedMarkdown,
   scaleNodeElement,
 } from './cardContent'
-import { createTitleLine, titleBadgeOf } from './titleLine'
+import {
+  GROUP_COLLAPSED_CLASS,
+  GROUP_THUMBS_CLASS,
+  createGroupThumbs,
+  groupMore,
+  hideGroupMore,
+  showGroupMore,
+} from './groupThumbs'
+import {
+  type Title,
+  applyTitleScale,
+  createTitle,
+  titleLabel,
+} from './nodeTitle'
+import {
+  type PageMemory,
+  type PageReport,
+  pagePictureRequest,
+  readPageMessage,
+  readPagePicture,
+  withPageBridge,
+} from './pageBridge'
 
 /** The title of an open PDF spread (domain/spread.ts): the document's name,
  * standing on the board for the whole of it — no frame, no body. */
@@ -72,16 +96,15 @@ const SPREAD_SHEET_CLASS = 'yolo-whiteboard-spread-sheet'
 const SPREAD_SHEET_NUMBER_CLASS = 'yolo-whiteboard-spread-sheet-number'
 const CARD_MEDIA_CLASS = 'yolo-whiteboard-card-media'
 const CARD_WEB_FRAME_CLASS = 'yolo-whiteboard-card-web-frame'
+/** An HTML card's frame, besides the class above: what is told the theme
+ * (styles/cards/content.css). */
+const CARD_PAGE_FRAME_CLASS = 'yolo-whiteboard-card-page-frame'
 const CARD_TITLE_CLASS = 'yolo-whiteboard-card-title'
 /** A portal's card (styles/cards/portal.css), its edges, the button that
  * opens its board, and what it says when it shows nothing. */
 const PORTAL_CLASS = 'yolo-whiteboard-portal'
 const PORTAL_EDGE_CLASS = 'yolo-whiteboard-portal-edge'
 const PORTAL_NOTICE_CLASS = 'yolo-whiteboard-portal-notice'
-/** A card's title that is a title line (./titleLine.ts) — a PDF's, in the
- * place its spread's title stands, so the two are one title, and a
- * portal's. */
-const CARD_TITLE_BADGED_CLASS = 'yolo-whiteboard-card-title-badged'
 const CARD_TITLE_BLOCK_CLASS = 'yolo-whiteboard-card-title-block'
 const CARD_MISSING_CLASS = 'yolo-whiteboard-card-missing'
 const CARD_UNSUPPORTED_PLACEHOLDER_CLASS =
@@ -96,6 +119,10 @@ const CARD_PARKED_CLASS = 'yolo-whiteboard-card-parked'
 /** A parked *web* card: taken out of layout altogether, which suspends the
  * page inside it. See WEB_FRAME_POOL_CAPACITY. */
 const CARD_POOLED_CLASS = 'yolo-whiteboard-card-pooled'
+/** An HTML card on its way to being pooled: hidden, but still laid out,
+ * while its page draws the picture it leaves behind
+ * (`parkPageWithPicture`). */
+const CARD_POOLING_CLASS = 'yolo-whiteboard-card-pooling'
 const CARD_HINT_CLASS = 'yolo-whiteboard-card-hint'
 /** A deleted card playing its way out (`playExit`): pixels only, never a
  * pointer target. */
@@ -108,6 +135,9 @@ const CARD_PICTURE_CLASS = 'yolo-whiteboard-card-picture'
 /** A picture of the whole card rather than of what its body shows: a text
  * card's or a note's (`showCardPicture`). */
 const CARD_PICTURE_WHOLE_CLASS = 'yolo-whiteboard-card-picture-whole'
+/** A card the board's own drawing stands in for until its content has
+ * rendered (`drawUnder`): there, but not shown. */
+const CARD_DRAWN_UNDER_CLASS = 'yolo-whiteboard-card-drawn-under'
 
 /**
  * What a web card's frame is allowed to do.
@@ -129,6 +159,21 @@ const WEB_FRAME_SANDBOX =
   'allow-forms allow-presentation allow-same-origin allow-scripts allow-modals'
 
 /**
+ * What an HTML card's frame is allowed to do: the web card's, less
+ * `allow-same-origin`.
+ *
+ * An HTML card's page is handed to its frame as `srcdoc`, and a `srcdoc`
+ * document allowed its own origin has *this window's* — measured on 1.15, it
+ * reaches `parent.app`, and with it the whole vault. Without it the page has
+ * an opaque origin of its own: its scripts, CDN scripts and `fetch` work,
+ * while `parent.app`, `parent.document`, `require` and `process` are all out
+ * of reach. The price is that the page's own `localStorage` throws, which
+ * the bridge (./pageBridge.ts) stands in for.
+ */
+const HTML_FRAME_SANDBOX =
+  'allow-forms allow-presentation allow-scripts allow-modals'
+
+/**
  * How many *web* cards may keep a live page while parked off screen.
  *
  * An `<iframe>` removed from the document tree loses its browsing context, and
@@ -142,6 +187,19 @@ const WEB_FRAME_SANDBOX =
  * real. Every other parked card is inert DOM and answers to `parkedCapacity`.
  */
 const WEB_FRAME_POOL_CAPACITY = 6
+
+/** How long a page being put away is kept laid out for its picture
+ * (`parkCard`). A page that has not answered by then is taken to be unable
+ * to — one stuck in its own script, or one whose bridge the page's own code
+ * got in the way of — and is put away without one. */
+const PAGE_PICTURE_WAIT_MS = 1000
+
+/** How a card being torn down leaves: at once (`false`), the way a deleted
+ * card does (`true`, `playExit`), fading where it stands (`'fade'`), or
+ * going somewhere as it goes — `keyframes` from where it stands, over the
+ * arrangement's motion (a card dropped on a collapsed group, into its cell
+ * of the box). */
+export type NodeExit = boolean | 'fade' | Readonly<{ keyframes: Keyframe[] }>
 
 export type NodeRuntime = {
   el: HTMLElement | null
@@ -175,12 +233,14 @@ export type NodeRuntime = {
    */
   releaseContent: (() => void) | null
   /**
-   * The URL this card's live web frame was built for, or null when its body
-   * holds anything else. Set only for web cards, and the flag that decides
-   * whether an unmount parks the card in the hidden pool instead of tearing it
-   * down (see WEB_FRAME_POOL_CAPACITY and `unmountNode`).
+   * What this card's live page was built from — a web card's URL, an HTML
+   * card's file and its version (`htmlPageKey`) — or null when its body holds
+   * anything else. What a re-render compares to know the page it would build
+   * is the one already showing, and the flag that decides whether an unmount
+   * parks the card in the hidden pool instead of tearing it down (see
+   * WEB_FRAME_POOL_CAPACITY and `unmountNode`).
    */
-  webFrameUrl: string | null
+  livePage: string | null
   /**
    * A PDF card's reader, or null when the body holds anything else. Like a
    * rendered note it is parked rather than destroyed when the card leaves the
@@ -198,6 +258,9 @@ export type NodeRuntime = {
    * in its body from its mount until its content has rendered
    * (`showCardPicture`); null the rest of the time. */
   picture: HTMLCanvasElement | null
+  /** In place of a picture, the board's own drawing of it stands in for it
+   * (`drawUnder`): it is not shown until its content has rendered. */
+  drawnUnder: boolean
 }
 
 /**
@@ -208,9 +271,6 @@ export type NodeRuntime = {
  */
 export type CardRendererCallbacks = Readonly<{
   getNode: (id: NodeId) => BoardNode | undefined
-  /** How wide an open spread's title may run before its name wraps
-   * (domain/spread.ts's `spreadTitleMaxWidth`). */
-  spreadTitleMaxWidth: (id: NodeId) => number
   /** A PDF card's reader scrolled, or loaded a page: an edge reaching a
    * passage in it may now be drawn somewhere else. */
   onPassagesMove: (id: NodeId) => void
@@ -238,15 +298,31 @@ export type CardRendererCallbacks = Readonly<{
   onNoteCardRendered: (id: NodeId) => void
   /** A card's one-pass render has finished: it shows its content now. */
   onContentRendered: (id: NodeId) => void
+  /** An image in a card's content has loaded. */
+  onImageLoaded: (img: HTMLImageElement) => void
+  /** Whether this frame may still start work on a card's content. */
   canBuildContent: () => boolean
+  /** One of this frame's card-content builds, taken if any is left. */
+  takeContentBuild: () => boolean
   /** The board's one queue for PDF page draws (../pdf/drawQueue.ts). */
   pdfDraws: PdfDrawQueue
   /** How far a card is from the middle of the viewport, for the order its
    * pages are drawn in. */
   drawPriority: (id: NodeId) => number
   /** The small picture standing for a card (../pictures/pictures.ts) — for
-   * a PDF card, the one of its page `page` — or null while it has none. */
-  picture: (id: NodeId, page?: number) => ImageBitmap | null
+   * a PDF card, the one of its page `page`, or a sharp one handed over from
+   * where the page was just shown — or null while it has none. */
+  picture: (id: NodeId, page?: number) => PagePicture | null
+  /** A PDF card's or sheet's reader shows every page in view in its own
+   * picture now (PdfReader's `onDrawn`). */
+  onPdfDrawn: (id: NodeId) => void
+  /** Whether the board draws the card's content itself, under the world —
+   * the GPU scene (../gpu/gpuBoard.ts), or the overview canvas while it is
+   * still drawing the board — and can go on doing so until its DOM has its
+   * content. */
+  drawnUnder: (id: NodeId) => boolean
+  /** A card's DOM has started showing it (`showsItself`). */
+  onShown: () => void
   queueContentSync: (id: NodeId) => void
   dequeueContentSync: (id: NodeId) => void
   getMountedCount: () => number
@@ -262,10 +338,15 @@ export type CardRendererCallbacks = Readonly<{
   /** What a card is drawn at: the scale of the portals it is behind
    * (domain/portals.ts's `ComposedPortal`), 1 for the board's own. */
   scaleOf: (id: NodeId) => number
-  /** The size a group's label is held at, in its own units, while it is
-   * seen smaller than the overview tier's threshold; null while the
-   * stylesheet's own value stands (canvas.ts's `syncGroupLabelScale`). */
-  groupLabelFontPx: (id: NodeId) => number | null
+  /** The title a node wears, or null (./nodeTitle.ts's `titleOf`). */
+  titleOf: (node: BoardNode) => Title | null
+  /** How much a node's title is scaled to be read on screen, 1 for not at
+   * all (./nodeTitle.ts's `titleScale`, at the scale it is seen at). */
+  titleScale: (id: NodeId) => number
+  /** How many things a group directly holds — how many its box shows. */
+  groupMemberCount: (id: NodeId) => number
+  /** A collapsed group's box was clicked: it opens. */
+  expandGroup: (id: NodeId) => void
   /** What a portal says instead of what is behind it, when it shows
    * nothing: null while it shows the board, or nothing at all. */
   portalNotice: (id: NodeId) => Readonly<{ title: string; hint: string }> | null
@@ -279,6 +360,14 @@ export type CardRendererCallbacks = Readonly<{
   /** How large a card is on screen (canvas.ts's `seenScaleOf`) — what a
    * PDF card's pages are drawn sharp for. */
   seenScaleOf: (id: NodeId) => number
+  /** What an HTML card's page opens with: what it reported of itself last
+   * (./pageBridge.ts). */
+  pageMemoryOf: (id: NodeId) => PageMemory
+  /** An HTML card's page reported where it is scrolled, or what it stored. */
+  onPageReport: (id: NodeId, report: PageReport) => void
+  /** An HTML card's page drew a picture of itself as it was put away
+   * (`parkCard`). The bitmap is the callee's to close. */
+  onPagePicture: (id: NodeId, picture: ImageBitmap) => void
   /** Where a PDF card's reader opens: the node's `startPage`. */
   getPdfStartPosition: (id: NodeId) => number | undefined
   /** The annotations of a PDF, for a reader to hold until it goes. */
@@ -300,6 +389,9 @@ export type CardRendererCallbacks = Readonly<{
  */
 export class CardRenderer {
   private readonly runtimeByNodeId = new Map<NodeId, NodeRuntime>()
+  /** The title each mounted node wears (`attachTitle`): a few dozen, and the
+   * ones a zoom resizes (`syncTitleScales`). */
+  private readonly titles = new Map<NodeId, HTMLElement>()
   /** Deleted cards still playing their exit (`playExit`): no longer cards,
    * but still holding content that has to be released when they finish. */
   private readonly exiting = new Set<NodeRuntime>()
@@ -323,8 +415,111 @@ export class CardRenderer {
   /** Cards that hold (or held) a PDF reader — what a camera move has to
    * reach (`setViewScale`). Pruned lazily as their readers go. */
   private readonly pdfCards = new Set<NodeId>()
+  /** The frames of the HTML cards that have one: who a message from a page
+   * is from (`onPageMessage`). */
+  private readonly pageFrames = new Map<NodeId, HTMLIFrameElement>()
+  /** The window `onPageMessage` listens on, from the first HTML card on. */
+  private pageMessagesFrom: Window | null = null
+  /** The frames whose page has loaded. */
+  private readonly loadedPages = new WeakSet<HTMLIFrameElement>()
+  /** The pictures asked of pages and not yet answered (`takePagePicture`),
+   * by the number each was asked with. */
+  private readonly pagePictures = new Map<
+    number,
+    Readonly<{
+      frame: HTMLIFrameElement
+      answer: (bitmap: ImageBitmap | null) => void
+    }>
+  >()
+  private pagePictureRequests = 0
+  /**
+   * A message from some frame to this card's window. A sandboxed page's
+   * origin is `"null"`, which says nothing about who sent it, so the sender
+   * is known by `source`: the one frame it is the window of. Anything else
+   * posted to this window — another card's, another plugin's — is not ours.
+   */
+  private readonly onPageMessage = (event: MessageEvent): void => {
+    if (event.source === null) return
+    for (const [id, frame] of this.pageFrames) {
+      if (frame.contentWindow !== event.source) continue
+      const picture = readPagePicture(event.data)
+      if (picture) {
+        const asked = this.pagePictures.get(picture.request)
+        // Not one this frame was asked for: nobody is waiting for it.
+        if (asked?.frame === frame) asked.answer(picture.bitmap)
+        else picture.bitmap?.close()
+        return
+      }
+      const report = readPageMessage(event.data)
+      if (report) this.callbacks.onPageReport(id, report)
+      return
+    }
+  }
+
+  /** Whether an HTML card's page can be asked for a picture now: loaded, and
+   * laid out — a parked page is `display: none` (parked.css) and has no
+   * window to draw. */
+  canPicturePage(id: NodeId): boolean {
+    const frame = this.pageFrames.get(id)
+    return (
+      frame !== undefined &&
+      this.loadedPages.has(frame) &&
+      frame.clientWidth > 0 &&
+      frame.clientHeight > 0
+    )
+  }
+
+  /**
+   * The picture an HTML card's page draws of itself (./pageBridge.ts):
+   * null when it answered that it could not, did not answer in
+   * PAGE_PICTURE_WAIT_MS, or is not there to ask.
+   */
+  private takePagePicture(id: NodeId): Promise<ImageBitmap | null> {
+    const frame = this.pageFrames.get(id)
+    const page = frame?.contentWindow
+    if (!frame || !page || !this.canPicturePage(id)) {
+      return Promise.resolve(null)
+    }
+    const win = this.context.getWindow()
+    const request = (this.pagePictureRequests += 1)
+    return new Promise((resolve) => {
+      const timer = win.setTimeout(() => answer(null), PAGE_PICTURE_WAIT_MS)
+      const answer = (bitmap: ImageBitmap | null): void => {
+        win.clearTimeout(timer)
+        if (!this.pagePictures.delete(request)) {
+          bitmap?.close()
+          return
+        }
+        // Gone while it was drawing: a picture of a page no longer shown.
+        if (this.pageFrames.get(id) !== frame) {
+          bitmap?.close()
+          resolve(null)
+          return
+        }
+        resolve(bitmap)
+      }
+      this.pagePictures.set(request, { frame, answer })
+      page.postMessage(pagePictureRequest(request), '*')
+    })
+  }
   /** Watches every mounted bare text for its size; created with the first. */
   private textObserver: ResizeObserver | null = null
+
+  private readonly imageLoaded = (event: Event): void => {
+    const img = event.target as HTMLImageElement | null
+    if (img?.tagName === 'IMG') this.callbacks.onImageLoaded(img)
+  }
+
+  /** The images that loaded before they were in `body` — the renderer
+   * builds a section apart and puts it in whole — whose `load` it never
+   * saw. */
+  private imagesAlreadyLoaded(body: HTMLElement): void {
+    for (const img of Array.from(body.querySelectorAll('img'))) {
+      if (img.complete && img.naturalWidth > 0) {
+        this.callbacks.onImageLoaded(img)
+      }
+    }
+  }
 
   constructor(
     private readonly context: YoloModuleHostFileViewContextV1,
@@ -338,6 +533,12 @@ export class CardRenderer {
   // selection, edit and history-restore code reaches a mounted card's DOM
   // through, now that this class owns `runtimeByNodeId`.
   // -----------------------------------------------------------------------
+
+  /** Whether a card's element is parked in the hidden pool: kept, but out
+   * of sight, and nothing in it can take focus. */
+  isParked(id: NodeId): boolean {
+    return this.parkedCards.has(id)
+  }
 
   getRuntime(id: NodeId): NodeRuntime | undefined {
     return this.runtimeByNodeId.get(id)
@@ -357,40 +558,6 @@ export class CardRenderer {
   hasLiveContent(id: NodeId): boolean {
     const bodyEl = this.runtimeByNodeId.get(id)?.bodyEl
     return bodyEl?.classList.contains(CARD_BODY_LIVE_CLASS) === true
-  }
-
-  /**
-   * The element of a card that shows its own content and nothing else has
-   * a hold on — what a picture of it is taken from
-   * (../pictures/cardPictures.ts): mounted and not parked, its one-pass
-   * render finished, and neither an editor nor a generation in its body.
-   * The focused card's scrollable preview is not one: it shows where it has
-   * been scrolled to, which is no card's look until it is let go of.
-   */
-  pictureSource(id: NodeId): HTMLElement | null {
-    const runtime = this.runtimeByNodeId.get(id)
-    if (!runtime?.el || !runtime.contentRendered) return null
-    if (runtime.contentRenderer === null || runtime.contentView !== null) {
-      return null
-    }
-    if (this.parkedCards.has(id)) return null
-    if (this.callbacks.isEditing(id) || this.callbacks.isGenerating(id)) {
-      return null
-    }
-    return runtime.el
-  }
-
-  /**
-   * Whether a card on the board is about to show its content — mounted, not
-   * parked, its one-pass render under way or waiting its turn — so that its
-   * picture is better taken from it in a moment (`pictureSource`) than
-   * built again off the board (../pictures/cardStage.ts).
-   */
-  contentPending(id: NodeId): boolean {
-    const runtime = this.runtimeByNodeId.get(id)
-    if (!runtime?.el || this.parkedCards.has(id)) return false
-    if (runtime.contentView !== null || runtime.contentRendered) return false
-    return !runtime.missingFile
   }
 
   /** Tears every mounted/parked card down to nothing — used by
@@ -413,6 +580,8 @@ export class CardRenderer {
     this.parkedCards.clear()
     this.textObserver?.disconnect()
     this.textObserver = null
+    this.pageMessagesFrom?.removeEventListener('message', this.onPageMessage)
+    this.pageMessagesFrom = null
   }
 
   /**
@@ -424,13 +593,15 @@ export class CardRenderer {
    * see `CardRendererCallbacks.purgeNode` for how the two halves stay one
    * operation from every other caller's point of view.
    */
-  destroyRuntime(id: NodeId, options?: Readonly<{ exit?: boolean }>): void {
+  destroyRuntime(id: NodeId, options?: Readonly<{ exit?: NodeExit }>): void {
     const runtime = this.runtimeByNodeId.get(id)
     this.runtimeByNodeId.delete(id)
     this.parkedCards.delete(id)
+    this.titles.delete(id)
     if (!runtime) return
     const el = runtime.el
-    if (options?.exit === true && el && this.playExit(runtime, el)) return
+    const exit = options?.exit ?? false
+    if (exit !== false && el && this.playExit(runtime, el, exit)) return
     this.destroyCardContent(runtime)
     el?.remove()
   }
@@ -449,13 +620,23 @@ export class CardRenderer {
    *
    * Declined — and the caller tears down at once — under reduced motion, and
    * for a card the viewer cannot see (parked in the pool).
+   *
+   * `'fade'`, it only fades, wherever it stands: a card gathered into a
+   * collapsed group's box is left there by the motion that took it
+   * (canvas.ts's `gather`), and settling inward would undo that. Given its
+   * own keyframes, it goes where they take it.
    */
-  private playExit(runtime: NodeRuntime, el: HTMLElement): boolean {
+  private playExit(
+    runtime: NodeRuntime,
+    el: HTMLElement,
+    exit: Exclude<NodeExit, false>,
+  ): boolean {
     const win = this.context.getWindow()
     if (win.matchMedia('(prefers-reduced-motion: reduce)').matches) return false
     if (
       el.classList.contains(CARD_PARKED_CLASS) ||
-      el.classList.contains(CARD_POOLED_CLASS)
+      el.classList.contains(CARD_POOLED_CLASS) ||
+      el.classList.contains(CARD_POOLING_CLASS)
     ) {
       return false
     }
@@ -467,40 +648,32 @@ export class CardRenderer {
       this.destroyCardContent(runtime)
       el.remove()
     }
-    const animation = el.animate(
-      [
-        { opacity: 1, transform: 'scale(1)' },
-        { opacity: 0, transform: `scale(${String(NODE_EXIT_TO_SCALE)})` },
-      ],
-      { duration: NODE_EXIT_MS, easing: NODE_EXIT_EASING, fill: 'forwards' },
-    )
+    const animation =
+      typeof exit === 'object'
+        ? el.animate(exit.keyframes, {
+            duration: ARRANGE_ANIMATION_MS,
+            easing: ARRANGE_ANIMATION_EASING,
+            fill: 'forwards',
+          })
+        : el.animate(
+            exit === 'fade'
+              ? [{ opacity: 1 }, { opacity: 0 }]
+              : [
+                  { opacity: 1, transform: 'scale(1)' },
+                  {
+                    opacity: 0,
+                    transform: `scale(${String(NODE_EXIT_TO_SCALE)})`,
+                  },
+                ],
+            {
+              duration: NODE_EXIT_MS,
+              easing: NODE_EXIT_EASING,
+              fill: 'forwards',
+            },
+          )
     animation.onfinish = finish
     animation.oncancel = finish
     return true
-  }
-
-  /**
-   * Lets a card that has just been added to the board arrive: it grows out of
-   * a slightly smaller, transparent version of itself into place. Only
-   * `opacity` and `transform`, as a Web Animation so nothing is left on the
-   * element for the next drag to inherit (the same reasoning as the
-   * arrangement FLIP in canvas.ts).
-   */
-  playEnter(id: NodeId): void {
-    const el = this.runtimeByNodeId.get(id)?.el
-    if (!el) return
-    const win = this.context.getWindow()
-    if (win.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    el.animate(
-      [
-        {
-          opacity: 0,
-          transform: `scale(${String(NODE_ENTER_FROM_SCALE)})`,
-        },
-        { opacity: 1, transform: 'scale(1)' },
-      ],
-      { duration: NODE_ENTER_MS, easing: ARRANGE_ANIMATION_EASING },
-    )
   }
 
   // -----------------------------------------------------------------------
@@ -603,25 +776,9 @@ export class CardRenderer {
     // here — selection, dragging, resizing, edges — it gets for free, because
     // it goes through the same runtime as a card.
     if (node.type === 'group') {
-      const label = doc.createElement('div')
-      label.className = GROUP_LABEL_CLASS
-      label.textContent = node.label ?? ''
-      // The label is renamed in place (see beginRename), so it needs the
-      // two listeners that end a rename. They are attached here, for the
-      // element's whole life, rather than for the duration of a session:
-      // both are no-ops until this group is the one being renamed, and a
-      // listener that outlives its session cannot leak one that doesn't.
-      label.spellcheck = false
-      label.addEventListener('keydown', (event) =>
-        this.callbacks.onGroupLabelKeyDown(id, event),
-      )
-      label.addEventListener('blur', () => this.callbacks.onGroupLabelBlur(id))
-      el.appendChild(label)
+      this.attachTitle(id, el, node)
+      this.syncGroupThumbs(id, el, node)
       this.worldEl.appendChild(el)
-      // A group mounting while the overview tier holds labels at a screen size
-      // has to arrive at that size, not at the stylesheet's.
-      const fontPx = this.callbacks.groupLabelFontPx(id)
-      if (fontPx !== null) label.style.fontSize = `${fontPx}px`
       this.runtimeByNodeId.set(id, {
         el,
         bodyEl: null,
@@ -631,11 +788,12 @@ export class CardRenderer {
         contentMarkdown: null,
         contentSourcePath: null,
         releaseContent: null,
-        webFrameUrl: null,
+        livePage: null,
         pdfReader: null,
         missingFile: false,
         noteText: null,
         picture: null,
+        drawnUnder: false,
       })
       return
     }
@@ -672,29 +830,33 @@ export class CardRenderer {
       return
     }
 
+    // A document of its own — a PDF, a board behind a portal — is named by a
+    // title (./nodeTitle.ts), the bar a group and an open spread wear; any
+    // other card from outside the board by a plain label.
     const chromeTitle =
       node.type === 'file'
         ? basenameWithoutExtension(node.file)
         : node.type === 'link'
           ? node.url
           : null
-    if (chromeTitle !== null) {
+    if (this.callbacks.titleOf(node)) {
+      this.attachTitle(id, el, node)
+      if (isPortal(node)) this.dressPortal(el)
+    } else if (chromeTitle !== null) {
       const title = doc.createElement('div')
       title.className = CARD_TITLE_CLASS
-      const badge = titleBadgeOf(node, this.callbacks.t)
-      const line = badge ? createTitleLine(doc, badge, chromeTitle) : null
-      if (line) {
-        title.classList.add(CARD_TITLE_BADGED_CLASS)
-        title.appendChild(line)
-      } else {
-        title.textContent = chromeTitle
-      }
+      title.textContent = chromeTitle
       el.appendChild(title)
-      if (isPortal(node)) this.dressPortal(el)
     }
 
     const body = createCardBody(doc)
     el.appendChild(body)
+    // Caught on the body, not the world: a card's content is often rendered
+    // before the card is in the document, and its images load meanwhile.
+    // `load` does not bubble; it is caught on its way down. An image loaded
+    // before it reached the body is found once the render is done
+    // (`imagesAlreadyLoaded`).
+    body.addEventListener('load', this.imageLoaded, true)
 
     // A sheet is a page of its document: named by the number in its corner,
     // the document itself by its title.
@@ -739,18 +901,15 @@ export class CardRenderer {
       contentMarkdown: null,
       contentSourcePath: null,
       releaseContent: null,
-      webFrameUrl: null,
+      livePage: null,
       pdfReader: null,
       missingFile: false,
       noteText: existing?.noteText ?? null,
       picture: null,
+      drawnUnder: false,
     })
     if (plain) this.observeText(el)
-    // The focused card is the one being read: it gets the whole note at
-    // once, with nothing standing in for it.
-    if (isCardPictured(node) && !this.callbacks.isFocused(id)) {
-      this.showCardPicture(id)
-    }
+    if (isCardPictured(node)) this.showCardPicture(id)
 
     void this.renderCardPreview(id)
   }
@@ -765,15 +924,8 @@ export class CardRenderer {
    * upwards from there (spread.css).
    */
   private mountSpreadTitle(id: NodeId, el: HTMLElement, node: FileNode): void {
-    const doc = el.ownerDocument
     el.classList.add(SPREAD_TITLE_CLASS)
-    this.applySpreadTitleMaxWidth(id, el)
-    const badge = titleBadgeOf(node, this.callbacks.t)
-    if (badge) {
-      el.appendChild(
-        createTitleLine(doc, badge, basenameWithoutExtension(node.file)),
-      )
-    }
+    this.attachTitle(id, el, node)
     this.worldEl.appendChild(el)
     this.runtimeByNodeId.set(id, {
       el,
@@ -784,29 +936,25 @@ export class CardRenderer {
       contentMarkdown: null,
       contentSourcePath: null,
       releaseContent: null,
-      webFrameUrl: null,
+      livePage: null,
       pdfReader: null,
       missingFile: false,
       noteText: null,
       picture: null,
+      drawnUnder: false,
     })
   }
 
-  /** Re-reads how wide every mounted spread title may run: its sheets are
-   * laid out again, scaled or moved without the title itself changing. */
-  syncSpreadTitleWidths(): void {
-    for (const [id, runtime] of this.runtimeByNodeId) {
-      if (runtime.el?.classList.contains(SPREAD_TITLE_CLASS)) {
-        this.applySpreadTitleMaxWidth(id, runtime.el)
-      }
-    }
+  /** A copy of the picture a mounted PDF card or sheet shows `page` with
+   * (PdfReader's `copyPicture`), or null when it has none of its own. */
+  copyPdfPicture(id: NodeId, page: number): HTMLCanvasElement | null {
+    return this.runtimeByNodeId.get(id)?.pdfReader?.copyPicture(page) ?? null
   }
 
-  private applySpreadTitleMaxWidth(id: NodeId, el: HTMLElement): void {
-    el.style.setProperty(
-      '--yolo-whiteboard-title-line-max-width',
-      `${this.callbacks.spreadTitleMaxWidth(id)}px`,
-    )
+  /** Whether a mounted PDF card's reader already shows every page in view
+   * in its own picture (PdfReader's `drawn`). */
+  pdfDrawn(id: NodeId): boolean {
+    return this.runtimeByNodeId.get(id)?.pdfReader?.drawn === true
   }
 
   /** Every PDF card marks its passages again (`passageMarks`). */
@@ -850,7 +998,7 @@ export class CardRenderer {
     // placeholders, groups — is torn down here, because
     // rebuilding it costs nothing worth keeping DOM for.
     if (
-      runtime.webFrameUrl !== null ||
+      runtime.livePage !== null ||
       runtime.pdfReader !== null ||
       runtime.contentRenderer !== null ||
       runtime.contentView !== null
@@ -887,9 +1035,13 @@ export class CardRenderer {
   private parkCard(id: NodeId, runtime: NodeRuntime): void {
     // A page has to leave layout to be suspended; a rendered note has to keep
     // its boxes so the measurements that make coming back free survive.
-    runtime.el?.classList.add(
-      runtime.webFrameUrl !== null ? CARD_POOLED_CLASS : CARD_PARKED_CLASS,
-    )
+    if (runtime.livePage === null) {
+      runtime.el?.classList.add(CARD_PARKED_CLASS)
+    } else if (this.canPicturePage(id)) {
+      this.parkPageWithPicture(id, runtime)
+    } else {
+      runtime.el?.classList.add(CARD_POOLED_CLASS)
+    }
     // A parked card is skipped with its contents, which leaves a box sized by
     // its content with nothing to size it by: bare text is held at the size
     // it had, and let go again when it comes back.
@@ -903,12 +1055,44 @@ export class CardRenderer {
     this.evictExcessParkedCards()
   }
 
+  /**
+   * Puts an HTML card away with a picture of how its page looked — the one
+   * the overview shows for it until it is up again (pictures/
+   * pagePictures.ts). This is the one moment a page's picture is taken: it
+   * is the last anyone saw of it, whether it was still or moving.
+   *
+   * The page can draw itself only while it has a window, so the card is
+   * hidden but left in layout (`-pooling`) until the picture is back, and
+   * suspended (`-pooled`) then. A card revealed, re-parked or torn down
+   * meanwhile is no longer this one's to finish.
+   */
+  private parkPageWithPicture(id: NodeId, runtime: NodeRuntime): void {
+    const el = runtime.el
+    if (!el) return
+    el.classList.add(CARD_POOLING_CLASS)
+    void this.takePagePicture(id).then((picture) => {
+      if (runtime.el === el && el.classList.contains(CARD_POOLING_CLASS)) {
+        el.classList.replace(CARD_POOLING_CLASS, CARD_POOLED_CLASS)
+      }
+      if (!picture) return
+      if (this.runtimeByNodeId.get(id) === runtime) {
+        this.callbacks.onPagePicture(id, picture)
+      } else {
+        picture.close()
+      }
+    })
+  }
+
   private revealParkedCard(id: NodeId): void {
     const runtime = this.runtimeByNodeId.get(id)
     const node = this.callbacks.getNode(id)
     this.parkedCards.delete(id)
     if (!runtime?.el) return
-    runtime.el.classList.remove(CARD_POOLED_CLASS, CARD_PARKED_CLASS)
+    runtime.el.classList.remove(
+      CARD_POOLED_CLASS,
+      CARD_POOLING_CLASS,
+      CARD_PARKED_CLASS,
+    )
     // The card sat out however much moved while it was hidden: an undo, an
     // align, a colour change on a multi-selection. Its geometry and its
     // selection state are re-applied from the board rather than trusted.
@@ -955,7 +1139,7 @@ export class CardRenderer {
    */
   private evictExcessParkedCards(): void {
     const livePages = [...this.parkedCards].filter(
-      (id) => this.runtimeByNodeId.get(id)?.webFrameUrl != null,
+      (id) => this.runtimeByNodeId.get(id)?.livePage != null,
     )
     for (const id of livePages.slice(
       0,
@@ -1008,7 +1192,7 @@ export class CardRenderer {
       this.parkedCards.size + this.callbacks.getMountedCount()
     let livePages = 0
     for (const runtime of this.runtimeByNodeId.values()) {
-      if (runtime.webFrameUrl !== null) livePages += 1
+      if (runtime.livePage !== null) livePages += 1
     }
     this.frozenWebFramePoolCapacity = livePages
   }
@@ -1025,40 +1209,119 @@ export class CardRenderer {
   }
 
   /**
-   * Holds every group's label at the size `groupLabelFontPx` gives it, or
-   * hands it back to the stylesheet (see constants.ts's
-   * OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX).
-   *
-   * Written on the label elements themselves rather than as a custom property
-   * on the world layer, which would be the shorter code and is the trap
-   * cameraController.ts's `applyZoomScale` documents: a custom property written
-   * on an element invalidates the style of its whole subtree, and the world's
-   * subtree includes every edge path on the board. There are a few dozen group
-   * labels; this touches exactly them, and only those whose size changed.
+   * Puts the title `node` wears (./nodeTitle.ts) on its element, in place of
+   * the one it had. A group's name is renamed in place (see beginRename), so
+   * it is given the two listeners that end a rename, for the bar's whole
+   * life: both are no-ops until this group is the one being renamed.
    */
-  syncGroupLabelFontSizes(): void {
-    for (const [id, runtime] of this.runtimeByNodeId) {
-      if (this.callbacks.getNode(id)?.type !== 'group') continue
-      this.applyGroupLabelFontSize(id, runtime)
+  private attachTitle(id: NodeId, el: HTMLElement, node: BoardNode): void {
+    const title = this.callbacks.titleOf(node)
+    const old = this.titles.get(id)
+    if (!title) {
+      old?.remove()
+      this.titles.delete(id)
+      return
     }
+    const bar = createTitle(this.context.getDocument(), title)
+    if (node.type === 'group') {
+      const label = titleLabel(bar)
+      label?.addEventListener('keydown', (event) =>
+        this.callbacks.onGroupLabelKeyDown(id, event),
+      )
+      label?.addEventListener('blur', () => this.callbacks.onGroupLabelBlur(id))
+    }
+    if (old?.parentElement === el) old.replaceWith(bar)
+    else el.appendChild(bar)
+    this.titles.set(id, bar)
+    // Arriving at the size every other title is held at now.
+    applyTitleScale(bar, this.callbacks.titleScale(id))
+  }
+
+  /** What each collapsed group's pictures were drawn from. */
+  private readonly thumbsDrawnFrom = new WeakMap<HTMLElement, GroupStash>()
+
+  /**
+   * A collapsed group's box of small pictures, built afresh — or taken away
+   * from a group that is open. The box is in the group's own units, under
+   * its title bar; cells and their count are domain/groups.ts's.
+   */
+  private syncGroupThumbs(id: NodeId, el: HTMLElement, node: GroupNode): void {
+    const existing = el.querySelector(`:scope > .${GROUP_THUMBS_CLASS}`)
+    // The box moved or renamed says what it said: kept as it is.
+    if (existing && node.stash && this.thumbsDrawnFrom.get(el) === node.stash) {
+      return
+    }
+    existing?.remove()
+    if (node.stash) this.thumbsDrawnFrom.set(el, node.stash)
+    const folded = node.stash !== undefined
+    el.classList.toggle(GROUP_COLLAPSED_CLASS, folded)
+    if (!folded) {
+      hideGroupMore(el)
+      return
+    }
+    const doc = this.context.getDocument()
+    showGroupMore(doc, el, groupMore(this.callbacks.groupMemberCount(id)))
+    el.appendChild(createGroupThumbs(doc, () => this.callbacks.expandGroup(id)))
+  }
+
+  /** Brings in the count over the last cell of open group `id`'s box ahead
+   * of the box, as its things start folding into it (canvas.ts's
+   * `foldGroupAway`): it fades in as they go into its cell. */
+  foreshowGroupMore(id: NodeId): void {
+    const el = this.runtimeByNodeId.get(id)?.el
+    if (!el) return
+    showGroupMore(
+      this.context.getDocument(),
+      el,
+      groupMore(this.callbacks.groupMemberCount(id)),
+      true,
+    )
+  }
+
+  /** The count brought in for a fold called off (`foreshowGroupMore`),
+   * faded out again. */
+  unforeshowGroupMore(id: NodeId): void {
+    const el = this.runtimeByNodeId.get(id)?.el
+    const node = this.callbacks.getNode(id)
+    if (el && node?.type === 'group' && !node.stash) hideGroupMore(el)
   }
 
   /**
-   * A group element's only child is its label — this class built it, so the
-   * cast states what it already knows.
-   *
-   * Deliberately not `instanceof HTMLElement`: in an Obsidian popout the node
-   * belongs to another window, whose `HTMLElement` is a different constructor,
-   * and the check would answer false for every group on the board (CLAUDE.md,
-   * Popout / Multi-window). Measured: it silently left every label at its
-   * stylesheet size in a popped-out view.
+   * Puts a mounted group's element in step with its node after the group
+   * changed — its frame moved or resized as what it holds did, its members
+   * or its hand-set size changed. Done in place rather than by a rebuild: a
+   * frame follows every move of every card in it. A bar whose name is being
+   * typed into is left alone until the rename ends.
    */
-  private applyGroupLabelFontSize(id: NodeId, runtime: NodeRuntime): void {
-    const label = runtime.el?.firstElementChild as HTMLElement | null
-    if (!label) return
-    const fontPx = this.callbacks.groupLabelFontPx(id)
-    const fontSize = fontPx === null ? '' : `${fontPx}px`
-    if (label.style.fontSize !== fontSize) label.style.fontSize = fontSize
+  refreshGroup(id: NodeId): void {
+    const node = this.callbacks.getNode(id)
+    const el = this.runtimeByNodeId.get(id)?.el
+    if (node?.type !== 'group' || !el) return
+    const scale = this.callbacks.scaleOf(id)
+    el.style.left = `${node.x}px`
+    el.style.top = `${node.y}px`
+    el.style.width = `${node.w / scale}px`
+    el.style.height = `${node.h / scale}px`
+    applyColorToElement(el, node.color)
+    this.syncGroupThumbs(id, el, node)
+    if (this.callbacks.isRenamingGroup(id)) return
+    this.attachTitle(id, el, node)
+  }
+
+  /**
+   * Holds every mounted title at the size `titleScale` gives it now.
+   *
+   * Written on the titles themselves rather than as a custom property on the
+   * world layer, which would be the shorter code and is the trap
+   * cameraController.ts's `applyZoomScale` documents: a custom property written
+   * on an element invalidates the style of its whole subtree, and the world's
+   * subtree includes every edge path on the board. There are a few dozen
+   * titles; this touches exactly them, and only those whose size changed.
+   */
+  syncTitleScales(): void {
+    for (const [id, bar] of this.titles) {
+      applyTitleScale(bar, this.callbacks.titleScale(id))
+    }
   }
 
   private evictParkedCard(id: NodeId): void {
@@ -1136,7 +1399,7 @@ export class CardRenderer {
     runtime.contentView = null
     runtime.contentSourcePath = null
     runtime.contentMarkdown = null
-    runtime.webFrameUrl = null
+    runtime.livePage = null
     runtime.pdfReader?.destroy()
     runtime.pdfReader = null
     this.runContentRelease(runtime)
@@ -1195,7 +1458,7 @@ export class CardRenderer {
         } else if (kind === 'unsupported') {
           this.renderUnsupportedFilePlaceholder(runtime, node.file)
         } else if (kind === 'html') {
-          this.renderFileFrameInto(runtime, node.file)
+          void this.renderHtmlFrameInto(id, runtime, node.file, entry.mtime)
         } else {
           this.renderMediaInto(id, runtime, node.file, kind)
         }
@@ -1290,7 +1553,7 @@ export class CardRenderer {
     // Same for a card that is being generated into: the stream owns the body,
     // and the text in it is not on the board yet.
     if (this.callbacks.isGenerating(id)) return
-    if (!this.callbacks.canBuildContent()) {
+    if (!this.callbacks.takeContentBuild()) {
       this.callbacks.queueContentSync(id)
       return
     }
@@ -1319,15 +1582,19 @@ export class CardRenderer {
     const plain = isPlainText(node)
     const scrollable =
       !plain && (this.callbacks.isFocused(id) || runtime.contentView !== null)
-    // The scrollable surface is the card being read, which is shown as it
-    // is or not at all.
-    if (scrollable) this.dropCardPicture(runtime)
+    // The scrollable surface is the card being read, which a picture does
+    // not stand in for (`showCardPicture`).
+    if (scrollable) this.dropPictureCanvas(runtime)
 
     const startLine =
       node && (node.type === 'text' || node.type === 'file')
         ? (node.startLine ?? 0)
         : 0
+    const startOffset = readingOffset(node)
     const wanted = scrollable ? markdown : clippedCardMarkdown(node, markdown)
+    // A clipped render shows its window as far into its first block as the
+    // card is read: a move of that alone renders nothing anew.
+    if (!scrollable) readClippedInto(bodyEl, startOffset)
     // Nothing to do when neither the visible source, what it resolves against,
     // nor which of the two surfaces should hold it has changed — which is
     // every edit made below an unfocused card's fold.
@@ -1366,12 +1633,14 @@ export class CardRenderer {
       if (runtime.el) this.holdTextSize(runtime.el, node)
       // The card's picture stays over the render arriving under it, and
       // goes once that has landed.
-      const picture = runtime.picture
+      const { picture, drawnUnder } = runtime
       runtime.picture = null
+      runtime.drawnUnder = false
       this.destroyCardContent(runtime)
       if (picture) bodyEl.replaceChildren(picture)
       else bodyEl.replaceChildren()
       runtime.picture = picture
+      runtime.drawnUnder = drawnUnder
     }
     runtime.contentSourcePath = sourcePath
     runtime.contentMarkdown = wanted
@@ -1392,15 +1661,25 @@ export class CardRenderer {
         // — and the window the card was showing has to be found again by
         // scrolling to it.
         bodyEl.classList.add(CARD_BODY_SCROLLS_CLASS)
-        if (startLine || endHandoff) {
-          view.scrollToLine(startLine, endHandoff ?? undefined)
+        // What stands in for it — the outgoing render, or the board's
+        // drawing — goes once the preview has rendered and found its place.
+        const settled =
+          endHandoff || runtime.drawnUnder
+            ? () => {
+                endHandoff?.()
+                this.dropCardPicture(runtime)
+              }
+            : undefined
+        if (startLine || startOffset || settled) {
+          view.scrollTo(startLine, startOffset, settled)
         }
       } catch (error) {
         this.callbacks.reportError('markdown render', error)
-        // Nothing is arriving to settle, so the outgoing render is not being
-        // held over anything: let it go rather than leave it laid over an
-        // empty body, where it would outlive the content it describes.
+        // Nothing is arriving to settle, so what stands in for it is not
+        // being held over anything: let it go rather than leave it laid over
+        // an empty body, where it would outlive the content it describes.
         endHandoff?.()
+        this.dropCardPicture(runtime)
       }
       return
     }
@@ -1413,6 +1692,7 @@ export class CardRenderer {
         wanted,
         sourcePath,
       ))
+      readClippedInto(bodyEl, startOffset)
     } catch (error) {
       this.dropCardPicture(runtime)
       this.callbacks.reportError('markdown render', error)
@@ -1425,6 +1705,7 @@ export class CardRenderer {
         if (plain) this.releaseTextSize(id)
         runtime.contentRendered = true
         this.dropCardPicture(runtime)
+        this.imagesAlreadyLoaded(bodyEl)
         this.callbacks.onContentRendered(id)
       })
       .catch((error: unknown) => {
@@ -1469,6 +1750,32 @@ export class CardRenderer {
     if (!view) return null
     const line = view.getScrollLine()
     return Number.isFinite(line) ? line : null
+  }
+
+  /**
+   * Where the card's preview is being read, as its window is kept
+   * (fileFormat.ts's `startLine` and `startOffset`): the block its top edge
+   * is in, and how far down it. Null with no preview, as
+   * `getContentScrollLine`.
+   */
+  getContentReadingPosition(
+    id: NodeId,
+  ): Readonly<{ line: number; offset: number }> | null {
+    const view = this.runtimeByNodeId.get(id)?.contentView
+    if (!view) return null
+    const read = view.getReadingPosition()
+    return Number.isFinite(read.line) && Number.isFinite(read.offset)
+      ? read
+      : null
+  }
+
+  /**
+   * Puts a card's preview, kept from when it was read before, back at the
+   * window the card has been shown at since: so it shows the same lines the
+   * moment it is focused again.
+   */
+  alignContent(id: NodeId, line: number, offset: number): void {
+    this.runtimeByNodeId.get(id)?.contentView?.scrollTo(line, offset)
   }
 
   scrollCardContent(id: NodeId, deltaX: number, deltaY: number): boolean {
@@ -1548,8 +1855,10 @@ export class CardRenderer {
     // thumbnail copied in, while held back it is a blank page over the
     // overview's picture of it. The file is opened and drawn later either
     // way — the reader asks `canStartWork` before each draw.
-    if (sheet === undefined && !this.callbacks.canBuildContent()) {
+    if (sheet === undefined && !this.callbacks.takeContentBuild()) {
       this.callbacks.queueContentSync(id)
+      // An empty body, until then: the board's drawing stands in for it.
+      if (!existing) this.drawUnder(id, runtime)
       return
     }
     this.destroyCardContent(runtime)
@@ -1568,6 +1877,8 @@ export class CardRenderer {
       drawQueue: this.callbacks.pdfDraws,
       drawPriority: () => this.callbacks.drawPriority(id),
       placeholder: (page) => this.callbacks.picture(id, page),
+      onShown: () => this.dropCardPicture(runtime),
+      onDrawn: () => this.callbacks.onPdfDrawn(id),
       annotations: this.callbacks.openAnnotations(path),
       annotationEvents: this.callbacks.getAnnotationEvents(),
       onPassagesMove: () => this.callbacks.onPassagesMove(id),
@@ -1575,6 +1886,9 @@ export class CardRenderer {
       reportError: (stage, error) => this.callbacks.reportError(stage, error),
     })
     runtime.pdfReader = reader
+    // A sheet shows its thumbnail at once; a whole reader is blank paper
+    // until its file has opened, which the board's drawing stands in for.
+    if (!reader.shown) this.drawUnder(id, runtime)
     bodyEl.classList.add(CARD_BODY_LIVE_CLASS)
     this.pdfCards.add(id)
   }
@@ -1776,8 +2090,8 @@ export class CardRenderer {
    *
    * Only http(s) loads, exactly as in Canvas's own `setFrameUrl`; anything
    * else is a card that says what it points at rather than a frame pointed
-   * somewhere it should not be. That gate is this method's whole job — the
-   * frame itself is `mountFrame`, shared with the HTML card.
+   * somewhere it should not be. The frame itself is `mountFrame`'s, shared
+   * with the HTML card.
    */
   private renderWebFrameInto(runtime: NodeRuntime, url: string): void {
     if (!WEB_URL_PATTERN.test(url)) {
@@ -1790,73 +2104,129 @@ export class CardRenderer {
       )
       return
     }
-    this.mountFrame(runtime, url)
-  }
-
-  /**
-   * Puts a vault HTML document on a card — the same frame a web card gets,
-   * pointed at the file's own `app://` URL (`vault.getResourceUrl`, as media
-   * cards do) rather than at the network.
-   *
-   * What such a page can and cannot do was measured against a running 1.13
-   * instance before this shipped, and the second half is a real product
-   * boundary rather than a detail:
-   *
-   *   - the document loads and its scripts run, in an ordinary browser
-   *     context: no `require`, no `process`, no reach into this window, and
-   *     `fetch` of any other `app://` file is refused. It is exactly as
-   *     privileged as the remote page in a web card, which is why it can share
-   *     that card's sandbox verbatim;
-   *   - **no sub-resource of a framed `app://` document loads at all** —
-   *     relative or absolute, stylesheet, script or image, with or without the
-   *     sandbox attribute. Only the frame's own top-level navigation is
-   *     served. So a self-contained document (inline CSS/JS, `data:` URIs, or
-   *     a CDN) renders exactly as it does in a browser, while a multi-file
-   *     export renders as unstyled markup. We do not detect and warn about the
-   *     second case: the card shows the file, and what the file depends on is
-   *     the file's business.
-   *
-   * The URL carries the file's mtime as a query (Obsidian's own cache-buster),
-   * so an edit on disk changes it and the identity check below reloads the
-   * frame rather than leaving a stale page mounted.
-   */
-  private renderFileFrameInto(runtime: NodeRuntime, path: string): void {
-    this.mountFrame(runtime, this.host.vault.getResourceUrl(path))
-  }
-
-  /**
-   * Builds the frame both web and HTML cards show. Callers have already
-   * decided that `url` is one this card may load.
-   *
-   * A sandboxed `<iframe>` — see WEB_FRAME_SANDBOX for why this and not the
-   * Electron `<webview>` Obsidian Canvas uses on desktop.
-   */
-  private mountFrame(runtime: NodeRuntime, url: string): void {
     // Already showing this exact page: leave it alone. Without this, a
     // re-render of a card whose body already holds the right page — a parked
     // web card revealed again, a content resync — would tear it down and
     // reload it, the reload the hidden pool exists to avoid, arrived at from
     // the other direction.
-    if (runtime.webFrameUrl === url) return
+    if (runtime.livePage === url) return
+    this.destroyCardContent(runtime)
+    const frame = this.createFrame(WEB_FRAME_SANDBOX)
+    frame.src = url
+    runtime.livePage = url
+    this.mountFrame(runtime, frame)
+  }
+
+  /**
+   * Puts a vault HTML document on a card: the file's text, with the bridge
+   * in front of it (./pageBridge.ts), handed to a frame as `srcdoc` and run
+   * in HTML_FRAME_SANDBOX.
+   *
+   * Not the file's own `app://` URL, which is what this used to load: a page
+   * served from there is a different origin from the board, so the board
+   * could neither put a script in front of it nor hear from it. As text, the
+   * page is the board's to prepare, and the bridge is how its scroll and its
+   * `localStorage` outlive the frame: it opens with what the card last
+   * remembered (`pageMemoryOf`) and reports every change back
+   * (`onPageMessage`), which the board writes to the node.
+   *
+   * What the page can load is unchanged: a `srcdoc` document has no address
+   * of its own, so a relative sub-resource resolves to nothing, exactly as
+   * the `app://` page's sub-resources were refused. A self-contained document
+   * (inline CSS/JS, `data:` URIs, or a CDN) renders as it does in a browser;
+   * a multi-file export renders as unstyled markup, and that is the file's
+   * business.
+   *
+   * The identity is the file and its mtime (`htmlPageKey`), claimed before
+   * the read: a re-render while the page shows, or while it is still being
+   * read, leaves it alone, and an edit on disk changes the mtime and so
+   * loads the new text.
+   */
+  private async renderHtmlFrameInto(
+    id: NodeId,
+    runtime: NodeRuntime,
+    path: string,
+    mtime: number,
+  ): Promise<void> {
+    const key = htmlPageKey(path, mtime)
+    if (runtime.livePage === key) return
     this.destroyCardContent(runtime)
     const bodyEl = runtime.bodyEl
     if (!bodyEl) return
-    const doc = this.context.getDocument()
-    const frame = doc.createElement('iframe')
+    bodyEl.replaceChildren()
+    bodyEl.classList.add(CARD_BODY_LIVE_CLASS, CARD_BODY_LOADING_CLASS)
+    runtime.livePage = key
+    let html: string
+    try {
+      html = await this.host.vault.readText(path)
+    } catch (error) {
+      if (runtime.livePage !== key) return
+      this.callbacks.reportError('readText (html card)', error)
+      this.destroyCardContent(runtime)
+      runtime.missingFile = true
+      this.renderMissingFilePlaceholder(runtime, path)
+      return
+    }
+    // Unmounted, rebuilt or superseded while the file was being read.
+    if (this.runtimeByNodeId.get(id) !== runtime) return
+    if (runtime.livePage !== key) return
+    const frame = this.createFrame(HTML_FRAME_SANDBOX)
+    frame.classList.add(CARD_PAGE_FRAME_CLASS)
+    // The frame's accessible name — and, having no address, what an export
+    // writes in its place (../export/domCopy.ts).
+    frame.title = path
+    frame.srcdoc = withPageBridge(html, this.callbacks.pageMemoryOf(id))
+    this.mountFrame(runtime, frame)
+    this.listenToPages()
+    this.pageFrames.set(id, frame)
+    frame.addEventListener('load', () => {
+      if (this.pageFrames.get(id) !== frame) return
+      this.loadedPages.add(frame)
+    })
+    const release = runtime.releaseContent
+    runtime.releaseContent = () => {
+      if (this.pageFrames.get(id) === frame) this.pageFrames.delete(id)
+      release?.()
+    }
+  }
+
+  /** Starts hearing from pages, on the window the board is in — in a popout,
+   * the popout's, which is where its cards' frames post to. */
+  private listenToPages(): void {
+    if (this.pageMessagesFrom) return
+    const win = this.context.getWindow()
+    win.addEventListener('message', this.onPageMessage)
+    this.pageMessagesFrom = win
+  }
+
+  /** A card's frame, not yet loading anything. See WEB_FRAME_SANDBOX for
+   * why a sandboxed `<iframe>` and not the Electron `<webview>` Obsidian
+   * Canvas uses on desktop. */
+  private createFrame(sandbox: string): HTMLIFrameElement {
+    const frame = this.context.getDocument().createElement('iframe')
     frame.className = CARD_WEB_FRAME_CLASS
-    frame.setAttribute('sandbox', WEB_FRAME_SANDBOX)
+    frame.setAttribute('sandbox', sandbox)
     frame.setAttribute('allow', 'fullscreen')
-    frame.src = url
+    return frame
+  }
+
+  /**
+   * Puts the frame both web and HTML cards show into the card's body.
+   * Callers have already claimed `livePage` for what it loads.
+   */
+  private mountFrame(runtime: NodeRuntime, frame: HTMLIFrameElement): void {
+    const bodyEl = runtime.bodyEl
+    if (!bodyEl) return
     bodyEl.replaceChildren(frame)
     bodyEl.classList.add(CARD_BODY_LIVE_CLASS)
     this.showLoadingUntil(bodyEl, frame)
-    runtime.webFrameUrl = url
     // A detached frame keeps its page (and its timers, media and sockets)
     // running until it is collected; navigating it away first is what ends
     // them. Reached only on a real teardown now — the node was deleted, the
     // board closed, or the card was evicted from the pool — because an
     // ordinary unmount parks the card instead.
     runtime.releaseContent = () => {
+      frame.removeAttribute('srcdoc')
       frame.src = 'about:blank'
       frame.remove()
     }
@@ -1896,7 +2266,7 @@ export class CardRenderer {
    */
   private showPictureUntil(
     bodyEl: HTMLElement,
-    picture: ImageBitmap,
+    picture: PagePicture,
     ready: Promise<unknown>,
   ): void {
     const canvas = bodyEl.ownerDocument.createElement('canvas')
@@ -1925,8 +2295,17 @@ export class CardRenderer {
    */
   private showCardPicture(id: NodeId): void {
     const runtime = this.runtimeByNodeId.get(id)
-    const picture = this.callbacks.picture(id)
-    if (!runtime?.bodyEl || !picture) return
+    if (!runtime?.bodyEl) return
+    // The focused card is the one being read: a picture, which is soft, does
+    // not stand in for it; the board's drawing, which is the card as it is,
+    // does.
+    const picture = this.callbacks.isFocused(id)
+      ? null
+      : this.callbacks.picture(id)
+    if (!picture) {
+      this.drawUnder(id, runtime)
+      return
+    }
     const canvas = runtime.bodyEl.ownerDocument.createElement('canvas')
     canvas.className = `${CARD_PICTURE_CLASS} ${CARD_PICTURE_WHOLE_CLASS}`
     canvas.width = picture.width
@@ -1936,8 +2315,42 @@ export class CardRenderer {
     runtime.picture = canvas
   }
 
-  /** Takes the card's picture out of its body, if it is there. */
+  /** Lets the board's drawing of the card stand in for it, where the board
+   * draws it: the card is not shown until it can show its content
+   * (`dropCardPicture`), and the drawing goes on until then. */
+  private drawUnder(id: NodeId, runtime: NodeRuntime): void {
+    if (!this.callbacks.drawnUnder(id)) return
+    runtime.drawnUnder = true
+    runtime.el?.classList.add(CARD_DRAWN_UNDER_CLASS)
+  }
+
+  /** Whether any mounted card is still waiting for its content with the
+   * board's drawing standing in for it (`drawUnder`). */
+  anyDrawnUnder(): boolean {
+    for (const runtime of this.runtimeByNodeId.values()) {
+      if (runtime.drawnUnder) return true
+    }
+    return false
+  }
+
+  /** Whether a mounted card's DOM shows it, rather than the board's drawing
+   * of it still standing in for it (`drawUnder`). */
+  showsItself(id: NodeId): boolean {
+    return this.runtimeByNodeId.get(id)?.drawnUnder !== true
+  }
+
+  /** Takes what stands in for the card's content away, if anything does. */
   private dropCardPicture(runtime: NodeRuntime): void {
+    if (runtime.drawnUnder) {
+      runtime.drawnUnder = false
+      runtime.el?.classList.remove(CARD_DRAWN_UNDER_CLASS)
+      this.callbacks.onShown()
+    }
+    this.dropPictureCanvas(runtime)
+  }
+
+  /** Takes the card's picture out of its body, if it is there. */
+  private dropPictureCanvas(runtime: NodeRuntime): void {
     const canvas = runtime.picture
     if (!canvas) return
     runtime.picture = null
@@ -1964,4 +2377,9 @@ export class CardRenderer {
     placeholder.append(title, hint)
     runtime.bodyEl.replaceChildren(placeholder)
   }
+}
+
+/** An HTML card's `livePage`: the file, at the version it was read. */
+function htmlPageKey(path: string, mtime: number): string {
+  return `${path}\n${mtime}`
 }

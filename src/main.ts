@@ -24,13 +24,15 @@ import {
 import { MarkdownInsertionTargetTracker } from './components/chat-view/markdownInsertionTarget'
 import { ConfirmModal } from './components/modals/ConfirmModal'
 import { mountUpdateToast } from './components/UpdateToast'
-import { CHAT_VIEW_TYPE } from './constants'
+import { CHAT_VIEW_TYPE, SPARKLE_VIEW_TYPE } from './constants'
 import { BAKED_PLUGIN_VERSION } from './constants/bakedVersion'
 import type { AgentRunApi, YoloAgentApi } from './core/agent/agent-api'
 import type {
   AgentConversationRunSummary,
   AgentSessionService,
 } from './core/agent/service'
+import { subagentTaskRegistry } from './core/agent/subagent/task-registry'
+import type { SubagentTaskRecord } from './core/agent/subagent/types'
 import {
   clearAllChatGPTOAuthServices,
   clearChatGPTOAuthService,
@@ -66,6 +68,7 @@ import type {
 import { getCliRuntimeDescriptor } from './core/cli-runtime/registry'
 import type { CliActiveRunState } from './core/cli-runtime/types'
 import { CLI_RUNTIME_IDS } from './core/cli-runtime/types'
+import { ConversationPreferencesStore } from './core/conversation/conversationPreferencesStore'
 import { DistributionFeedClient } from './core/distribution/distributionFeedClient'
 import { localeStore } from './core/i18n/localeStore'
 import {
@@ -101,6 +104,8 @@ import {
   ModuleFileTextRendererRegistry,
   ModuleIntentStore,
   ModuleLoader,
+  ModuleMathCapabilityProvider,
+  ModuleNetworkCapabilityProvider,
   ModulePdfCapabilityProvider,
   ModulePrivateStorageCapabilityProvider,
   type ModuleRibbonSlots,
@@ -186,7 +191,6 @@ import {
   prewarmLiteSkillRegistry,
   updateLiteSkillRegistrySettings,
 } from './core/skills/liteSkills'
-import type { ToolContext } from './core/tools/types'
 import {
   type AutoUpdatedCore,
   type AutoUpdatedItem,
@@ -207,7 +211,7 @@ import {
   ModuleUpdateController,
   type ModuleUpdateOffer,
 } from './core/update/moduleUpdateController'
-import { openCommunityPluginsSettings } from './core/update/openCommunityPluginsSettings'
+import { openInstallGuide } from './core/update/openInstallGuide'
 import {
   type PluginUpdateState,
   applyRepairFiles,
@@ -278,8 +282,8 @@ import {
   parseYoloSettings,
 } from './settings/schema/settings'
 import { YoloSettingTab } from './settings/SettingTab'
+import { SparkleView } from './SparkleView'
 import type { ApplyViewState } from './types/apply-view.types'
-import { ConversationOverrideSettings } from './types/conversation-settings.types'
 import type {
   Mentionable,
   MentionableBlockData,
@@ -288,6 +292,7 @@ import type {
 import { MentionableFile, MentionableFolder } from './types/mentionable'
 import { isUntitledConversationTitle } from './utils/chat/conversationTitle'
 import { captureReactDocumentListeners } from './utils/dom/react-document-listeners'
+import { isInstanceOf } from './utils/dom/window-context'
 import { stableStringify } from './utils/json/stableStringify'
 import { applyKnownMaxContextTokensToChatModels } from './utils/llm/model-capability-registry'
 import { getMentionableBlockData } from './utils/obsidian'
@@ -409,6 +414,8 @@ export default class YoloPlugin extends Plugin {
   private cliRuntimeCapabilityError: unknown = null
   private cliRunSummaryUnsubscribe: (() => void) | null = null
   private agentService: AgentSessionService | null = null
+  private conversationPreferencesStore: ConversationPreferencesStore | null =
+    null
   private agentServiceReady: Promise<AgentSessionService> | null = null
   private agentApiService: AgentRunApi | null = null
   private agentNotificationCoordinator: AgentNotificationCoordinator | null =
@@ -456,6 +463,14 @@ export default class YoloPlugin extends Plugin {
           enableProjectInstructions:
             assistant.enableProjectInstructions ?? false,
           workspaceScope: assistant.workspaceScope ?? null,
+        }))
+        .sort((left, right) => left.id.localeCompare(right.id)),
+      // A project's scope replaces the assistant's and decides which
+      // AGENTS.md / CLAUDE.md files are read.
+      projects: (settings.projects ?? [])
+        .map((project) => ({
+          id: project.id,
+          workspaceScope: project.workspaceScope,
         }))
         .sort((left, right) => left.id.localeCompare(right.id)),
     })
@@ -1086,7 +1101,9 @@ export default class YoloPlugin extends Plugin {
         promptSourceWatcher: agentService.getPromptSourceWatcher(),
         runSubagent: async (input) => {
           const { runSubagent } = await import('./core/agent/subagent/runner')
-          return (runSubagent as NonNullable<ToolContext['runSubagent']>)(input)
+          return runSubagent(input as Parameters<typeof runSubagent>[0], {
+            agentService,
+          })
         },
         resolveModuleFileTextRenderer: (extension) =>
           this.moduleFileTextRendererRegistry.resolve(extension),
@@ -1168,48 +1185,22 @@ export default class YoloPlugin extends Plugin {
     this.webviewSelectionBridge.start()
   }
 
-  private getActiveConversationOverrides():
-    | ConversationOverrideSettings
-    | undefined {
-    const leaf = this.getChatViewNavigator().resolveTargetChatLeaf({
-      allowCreate: false,
-    })
-    if (!(leaf?.view instanceof ChatView)) {
-      return undefined
-    }
-    return leaf.view.getCurrentConversationOverrides()
-  }
-
-  private resolveContinuationParams(overrides?: ConversationOverrideSettings): {
+  private resolveContinuationParams(): {
     temperature?: number
     topP?: number
     stream: boolean
   } {
     const continuation = this.settings.continuationOptions ?? {}
-
-    const temperature =
-      typeof continuation.temperature === 'number'
-        ? continuation.temperature
-        : typeof overrides?.temperature === 'number'
-          ? overrides.temperature
-          : undefined
-
-    const overrideTopP = overrides?.top_p
-    const topP =
-      typeof continuation.topP === 'number'
-        ? continuation.topP
-        : typeof overrideTopP === 'number'
-          ? overrideTopP
-          : undefined
-
-    const stream =
-      typeof continuation.stream === 'boolean'
-        ? continuation.stream
-        : typeof overrides?.stream === 'boolean'
-          ? overrides.stream
-          : true
-
-    return { temperature, topP, stream }
+    return {
+      temperature:
+        typeof continuation.temperature === 'number'
+          ? continuation.temperature
+          : undefined,
+      topP:
+        typeof continuation.topP === 'number' ? continuation.topP : undefined,
+      stream:
+        typeof continuation.stream === 'boolean' ? continuation.stream : true,
+    }
   }
 
   private resolveObsidianLanguage(): Language {
@@ -1321,7 +1312,12 @@ export default class YoloPlugin extends Plugin {
             throw new Error('[YOLO] Plugin unloaded during agent warmup')
           }
           const { persistConversationMessages } =
-            createAgentConversationPersistence(this.app, () => this.settings)
+            createAgentConversationPersistence(this.app, () => this.settings, {
+              getNewConversationFields: (conversationId) =>
+                this.getConversationPreferencesStore().fileFields(
+                  conversationId,
+                ),
+            })
           const service = new AgentSessionService({
             getSettings: () => this.settings,
             persistConversationMessages,
@@ -1349,6 +1345,16 @@ export default class YoloPlugin extends Plugin {
       })()
     }
     return this.agentServiceReady
+  }
+
+  /** The owner of every conversation's preferences (see the class). */
+  getConversationPreferencesStore(): ConversationPreferencesStore {
+    return (this.conversationPreferencesStore ??=
+      new ConversationPreferencesStore({
+        getSettings: () => this.settings,
+        setSettings: (settings) => this.setSettings(settings),
+        getChatManager: () => new ChatManager(this.app, this.settings),
+      }))
   }
 
   getAgentService(): AgentSessionService {
@@ -1432,7 +1438,7 @@ export default class YoloPlugin extends Plugin {
     this.registerDomEvent(statusBarItem, 'click', (event) => {
       if (
         this.backgroundStatusPanel &&
-        event.target instanceof Node &&
+        isInstanceOf(event.target, Node) &&
         this.backgroundStatusPanel.contains(event.target)
       ) {
         return
@@ -1444,7 +1450,7 @@ export default class YoloPlugin extends Plugin {
       if (
         !this.isBackgroundStatusPanelOpen() ||
         !this.backgroundStatusBarItem ||
-        !(event.target instanceof Node)
+        !isInstanceOf(event.target, Node)
       ) {
         return
       }
@@ -1528,12 +1534,7 @@ export default class YoloPlugin extends Plugin {
             : this.t('statusBar.agentStatusRunning', '运行中')),
         status: summary.isWaitingApproval ? 'waiting' : 'running',
         updatedAt: Date.now(),
-        action: summary.activity?.kind.startsWith('module:')
-          ? undefined
-          : {
-              type: 'open-conversation',
-              conversationId: summary.conversationId,
-            },
+        action: this.resolveAgentActivityAction(summary),
       })
     }
 
@@ -1546,6 +1547,37 @@ export default class YoloPlugin extends Plugin {
       }
       registry.remove(activityId)
     }
+  }
+
+  /**
+   * A conversation's row reopens it. A subagent's conversation is headless and
+   * has no view of its own, so its row opens that subagent's detail in the
+   * parent conversation instead (#645); a module's run has nothing to open.
+   */
+  private resolveAgentActivityAction(
+    summary: AgentConversationRunSummary,
+  ): BackgroundActivity['action'] {
+    const kind = summary.activity?.kind
+    if (kind === 'subagent') {
+      const record = subagentTaskRegistry.get(summary.conversationId)
+      return record
+        ? {
+            type: 'callback',
+            run: () => {
+              void this.openSubagentDetail(record)
+            },
+          }
+        : undefined
+    }
+    if (kind?.startsWith('module:')) return undefined
+    return { type: 'open-conversation', conversationId: summary.conversationId }
+  }
+
+  private async openSubagentDetail(record: SubagentTaskRecord): Promise<void> {
+    const chatView = await this.getChatViewNavigator().revealConversation(
+      record.conversationId,
+    )
+    await chatView?.openSubagentDetail(record.conversationId, record.source)
   }
 
   private syncCliBackgroundActivities(
@@ -1926,11 +1958,9 @@ export default class YoloPlugin extends Plugin {
         return
       }
       if (currentAction.type === 'open-conversation') {
-        void this.openChatView({
-          placement: 'split',
-          initialConversationId: currentAction.conversationId,
-          forceNewLeaf: true,
-        })
+        void this.getChatViewNavigator().revealConversation(
+          currentAction.conversationId,
+        )
         return
       }
       if (currentAction.type === 'open-knowledge-settings') {
@@ -2002,9 +2032,7 @@ export default class YoloPlugin extends Plugin {
     const fullLabel = this.t(descriptor.labelKey, descriptor.defaultLabel)
     badge.classList.add(`yolo-runtime-badge--${runtimeId}`)
     badge.setText(
-      descriptor.shortLabelKey
-        ? this.t(descriptor.shortLabelKey, 'CC')
-        : fullLabel,
+      this.t(descriptor.shortLabelKey, descriptor.defaultShortLabel),
     )
     badge.setAttribute('data-runtime-id', runtimeId)
     badge.setAttribute('aria-label', fullLabel)
@@ -2085,10 +2113,7 @@ export default class YoloPlugin extends Plugin {
         getEditorView: (editor) => this.getEditorView(editor),
         getActiveMarkdownView: () =>
           this.app.workspace.getActiveViewOfType(MarkdownView),
-        getActiveConversationOverrides: () =>
-          this.getActiveConversationOverrides(),
-        resolveContinuationParams: (overrides) =>
-          this.resolveContinuationParams(overrides),
+        resolveContinuationParams: () => this.resolveContinuationParams(),
         getActiveFileTitle: () =>
           this.app.workspace.getActiveFile()?.basename?.trim() ?? '',
         setTabCompletionDisplay: (view, payload) =>
@@ -2119,7 +2144,7 @@ export default class YoloPlugin extends Plugin {
     return this.inlineSuggestionController
   }
 
-  private getDiffReviewController(): DiffReviewController {
+  getDiffReviewController(): DiffReviewController {
     if (!this.diffReviewController) {
       this.diffReviewController = new DiffReviewController({
         plugin: this,
@@ -2158,31 +2183,16 @@ export default class YoloPlugin extends Plugin {
       return true
     }
 
-    const opened = this.getDiffReviewController().openReview(state)
-    if (opened) return true
-
-    const markdownLeaves = this.app.workspace.getLeavesOfType('markdown')
-    const targetLeaf = markdownLeaves.find((leaf) => {
-      const view = leaf.view
-      if (!(view instanceof MarkdownView)) return false
-      return view.file?.path === state.file.path
-    })
-
-    if (targetLeaf?.view instanceof MarkdownView) {
-      this.app.workspace.setActiveLeaf(targetLeaf, { focus: true })
-      const openedInTarget = this.getDiffReviewController().openReviewInView(
-        targetLeaf.view,
-        state,
-      )
-      if (openedInTarget) return true
+    if (await this.getDiffReviewController().openReviewForFile(state)) {
+      return true
     }
 
-    const leaf = this.app.workspace.getLeaf(false)
-    await leaf?.openFile(state.file, { active: true })
-    const openedAfterFocus = this.getDiffReviewController().openReview(state)
-    if (openedAfterFocus) return true
-
-    new Notice('请先打开目标文件后再应用修改。')
+    new Notice(
+      this.t(
+        'applyView.openReviewFailed',
+        'Could not open the target file to review the changes.',
+      ),
+    )
     return false
   }
 
@@ -2193,10 +2203,7 @@ export default class YoloPlugin extends Plugin {
         getSettings: () => this.settings,
         setSettings: (newSettings) => this.setSettings(newSettings),
         t: (key, fallback) => this.t(key, fallback),
-        getActiveConversationOverrides: () =>
-          this.getActiveConversationOverrides(),
-        resolveContinuationParams: (overrides) =>
-          this.resolveContinuationParams(overrides),
+        resolveContinuationParams: () => this.resolveContinuationParams(),
         getEditorView: (editor) => this.getEditorView(editor),
         registerTimeout: (callback, timeout) =>
           this.registerTimeout(callback, timeout),
@@ -2376,6 +2383,7 @@ export default class YoloPlugin extends Plugin {
     })
 
     this.registerView(CHAT_VIEW_TYPE, (leaf) => new ChatView(leaf, this))
+    this.registerView(SPARKLE_VIEW_TYPE, (leaf) => new SparkleView(leaf, this))
     this.startWebviewSelectionBridge()
 
     this.newTabEmptyStateEnhancer = new NewTabEmptyStateEnhancer(this)
@@ -2408,6 +2416,10 @@ export default class YoloPlugin extends Plugin {
       this.showRibbonPlacementMenu(event)
     })
 
+    this.addRibbonIcon('sparkles', this.t('commands.openSparkle'), () => {
+      void this.openSparkleView()
+    })
+
     this.setupBackgroundActivityStatusBar()
     this.updateToastCleanup = mountUpdateToast(this)
     // The toast is anchored to the window (not a chat view), so trigger the
@@ -2434,6 +2446,14 @@ export default class YoloPlugin extends Plugin {
       name: this.t('commands.openChatSidebar'),
       callback: () => {
         void this.openChatView({ placement: 'sidebar' })
+      },
+    })
+
+    this.addCommand({
+      id: 'open-sparkle',
+      name: this.t('commands.openSparkle'),
+      callback: () => {
+        void this.openSparkleView()
       },
     })
 
@@ -2482,8 +2502,7 @@ export default class YoloPlugin extends Plugin {
     })
 
     // issue #567 Step 2：只在活动叶子是聊天视图时可用，让命令面板/快捷键/
-    // Commander 能达到聊天内容区的历史弹层入口（该入口本身仍锚定在
-    // ChatHeader 的 History 按钮上，命令只是多一条打开路径）。
+    // Commander 能直达对话历史：展开侧边栏（或打开抽屉）并唤出历史搜索。
     this.addCommand({
       id: 'open-chat-history',
       name: this.t('commands.openChatHistory'),
@@ -3957,7 +3976,7 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
     this.updateCheckResult = null
     this.notifyUpdateCheckListeners()
     if (reload === 'plugin') {
-      reloadPlugin(this.app, this.manifest.id)
+      reloadPlugin(this.app, this.manifest.id, this.manifest.dir!)
     } else {
       window.location.reload()
     }
@@ -3979,7 +3998,7 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
           )
         : null
     if (!result?.hasUpdate || !result.assets) {
-      openCommunityPluginsSettings(this.app)
+      openInstallGuide(this.resolveObsidianLanguage())
       return
     }
     await this.downloadPluginRelease(result.latestVersion, result.assets)
@@ -3989,7 +4008,7 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
       state.version !== normalizePluginVersion(result.latestVersion)
     ) {
       new Notice(this.t('update.downloadFailed', 'Download failed'))
-      openCommunityPluginsSettings(this.app)
+      openInstallGuide(this.resolveObsidianLanguage())
       return
     }
     // Reloads the window on success. A too-old Obsidian opens its own modal.
@@ -4406,6 +4425,23 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
     await this.getChatViewNavigator().addImageToChat(image)
   }
 
+  /**
+   * Reveals the Sparkle pane, creating it in the right sidebar the first time.
+   * One instance is enough: it always follows the active note.
+   */
+  async openSparkleView(): Promise<void> {
+    const { workspace } = this.app
+    const existing = workspace.getLeavesOfType(SPARKLE_VIEW_TYPE)[0]
+    if (existing) {
+      await workspace.revealLeaf(existing)
+      return
+    }
+    const leaf = workspace.getRightLeaf(false)
+    if (!leaf) return
+    await leaf.setViewState({ type: SPARKLE_VIEW_TYPE, active: true })
+    await workspace.revealLeaf(leaf)
+  }
+
   async getDbManager(): Promise<DatabaseManager> {
     if (this.dbManager) {
       return this.dbManager
@@ -4590,6 +4626,8 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
             )
           },
         }),
+        math: new ModuleMathCapabilityProvider(),
+        network: new ModuleNetworkCapabilityProvider(),
         privateStorage: new ModulePrivateStorageCapabilityProvider({
           synchronized: {
             adapter: this.app.vault.adapter,
@@ -4770,15 +4808,19 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
           moduleSkillMaterializer.materialize(
             moduleId,
             artifact,
-            // A module's modes may share a package; the projection is
-            // per-module, so declarations are unioned.
+            // A module's modes and tool sets may share a package; the
+            // projection is per-module, so declarations are unioned.
             [
-              ...new Set(
-                this.moduleChatModeRegistry
+              ...new Set([
+                ...this.moduleChatModeRegistry
                   .getSnapshot()
                   .filter((entry) => entry.moduleId === moduleId)
                   .flatMap((entry) => entry.mode.skills ?? []),
-              ),
+                ...this.moduleToolSetRegistry
+                  .getSnapshot()
+                  .filter((entry) => entry.moduleId === moduleId)
+                  .flatMap((entry) => entry.set.skills ?? []),
+              ]),
             ],
             signal,
           ),
@@ -4856,6 +4898,14 @@ ${validationResult.error.issues.map((v) => v.message).join('\n')}`)
         this.moduleChatModeRegistry
           .getSnapshot()
           .map((entry) => entry.fullModeId),
+      listToolSetSkills: () =>
+        this.moduleToolSetRegistry
+          .getSnapshot()
+          .filter((entry) => entry.availability.status === 'available')
+          .map((entry) => ({
+            moduleId: entry.moduleId,
+            skillPaths: entry.set.skills ?? [],
+          })),
       resolveSkillPath: (moduleId, declaredSkillPath) =>
         resolveModuleSkillVaultPath(
           getYoloModuleSkillsDir(moduleId, this.settings),

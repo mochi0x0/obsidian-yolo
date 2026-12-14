@@ -42,6 +42,7 @@ const CHROME_SELECTORS = [
   '.yolo-whiteboard-card-stream-stop',
   '.yolo-whiteboard-card-parked',
   '.yolo-whiteboard-card-pooled',
+  '.yolo-whiteboard-card-pooling',
   '.yolo-whiteboard-card-exiting',
   '.yolo-whiteboard-pdf-text',
   '.yolo-whiteboard-pdf-text-probe',
@@ -236,7 +237,10 @@ function tagLive(live: HTMLElement, hooks: CopyHooks): Map<string, Tagged> {
     } else if (el.tagName === 'VIDEO') {
       tag(el, { kind: 'video', el: el as HTMLVideoElement })
     } else if (el.tagName === 'IFRAME') {
-      tag(el, { kind: 'frame', src: (el as HTMLIFrameElement).src })
+      // A page handed over as `srcdoc` has no address; its title says what
+      // it is instead.
+      const frame = el as HTMLIFrameElement
+      tag(el, { kind: 'frame', src: frame.src || frame.title })
     }
   }
   return tagged

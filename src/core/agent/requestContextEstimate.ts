@@ -7,6 +7,7 @@ import type {
   ChatMessage,
 } from '../../types/chat'
 import type { ChatModel } from '../../types/chat-model.types'
+import type { ChatProject } from '../../types/project.types'
 import type { LLMProviderApiType } from '../../types/provider.types'
 import { RequestContextBuilder } from '../../utils/chat/requestContextBuilder'
 import { estimateJsonTokens } from '../../utils/llm/contextTokenEstimate'
@@ -14,6 +15,7 @@ import { McpManager } from '../mcp/mcpManager'
 import type { ChatModeCapabilityOverrides } from '../tools/types'
 
 import type { ChatContextPolicy } from './chat-runtime-profiles'
+import type { AgentRunKind } from './run-kind'
 import { type RuntimeMode, buildRuntimeModePrompt } from './runtime-mode-prompt'
 import { selectAllowedTools } from './tool-selection'
 
@@ -35,6 +37,8 @@ export const estimateContinuationRequestContextTokens = async ({
   modePersonaModuleId,
   moduleChatModeId,
   contextPolicy,
+  project,
+  runKind,
 }: {
   requestContextBuilder: RequestContextBuilder
   mcpManager: McpManager
@@ -54,6 +58,9 @@ export const estimateContinuationRequestContextTokens = async ({
   modePersonaModuleId?: string
   moduleChatModeId?: string
   contextPolicy?: ChatContextPolicy
+  project?: ChatProject | null
+  /** The run being estimated — decides assembled vs caller-supplied prompt. */
+  runKind: AgentRunKind
 }): Promise<number> => {
   const availableTools = await mcpManager.listAvailableTools({
     capabilityOverrides,
@@ -88,6 +95,8 @@ export const estimateContinuationRequestContextTokens = async ({
     modePersonaModuleId,
     moduleChatModeId,
     contextPolicy,
+    project,
+    runKind,
     // Token estimate only: never create/freeze the snapshot ahead of the real request.
     systemPromptSnapshotMode: 'reuse',
   })

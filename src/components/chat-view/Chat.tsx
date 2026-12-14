@@ -1,4 +1,5 @@
 import { EditorView } from '@codemirror/view'
+import { useReducedMotion } from 'framer-motion'
 import { Pencil, Trash2 } from 'lucide-react'
 import { MarkdownView, Notice, TFile, TFolder } from 'obsidian'
 import {
@@ -24,13 +25,13 @@ import {
   resolveAssistantIncludeCurrentFileContent,
   resolveAssistantTimeContextEnabled,
 } from '../../core/agent/assistant-capabilities'
-import { resolveAssistantModelId } from '../../core/agent/assistant-model'
-import type { ChatMode } from '../../core/agent/chat-mode'
 import {
   availableBuiltinChatModes,
   isModuleChatMode,
 } from '../../core/agent/chat-mode'
 import { getLatestAssistantContextUsage } from '../../core/agent/compaction'
+import { resolveAssistantOrDefault } from '../../core/agent/default-assistant'
+import { subagentTaskRegistry } from '../../core/agent/subagent/task-registry'
 import {
   type ChatRuntimeId,
   type CliRuntimeScope,
@@ -40,6 +41,7 @@ import {
   createYoloChatRuntimeActions,
   isCliRuntime,
   isCliRuntimeAvailable,
+  isFirstCliTurn,
 } from '../../core/cli-runtime'
 import { resolveLocalizedText } from '../../core/modules/moduleI18n'
 import type { ChatLeafPlacement } from '../../features/chat/chatLeafSessionManager'
@@ -50,8 +52,7 @@ import {
 } from '../../hooks/useChatHistory'
 import { useChatManager } from '../../hooks/useJsonManagers'
 import { useLiteSkillEntries } from '../../hooks/useLiteSkillEntries'
-import type { ChatMessage, ChatUserMessage } from '../../types/chat'
-import type { ConversationOverrideSettings } from '../../types/conversation-settings.types'
+import type { ChatMessage, ChatUserMessage, TaskSource } from '../../types/chat'
 import type {
   Mentionable,
   MentionableAssistantQuote,
@@ -59,6 +60,7 @@ import type {
   MentionableImage,
   MentionableWebSelection,
 } from '../../types/mentionable'
+import type { ChatProject } from '../../types/project.types'
 import {
   REASONING_LEVELS,
   ReasoningLevel,
@@ -79,23 +81,26 @@ import { ObsidianIcon } from '../common/ObsidianIcon'
 
 // removed Prompt Templates feature
 
+import { type AgentRef, parseAgentRef } from './agent-picker/agentRef'
+import { useAgentSwitching } from './agent-picker/useAgentSwitching'
 import { AssistantRenderStreamProvider } from './assistant-render-stream-context'
+import { selectProjectConversations } from './chat-history-list'
 import {
   CLAUDE_CODE_CHAT_MODES,
   CODEX_CHAT_MODES,
   type ModuleChatModeOption,
   type YoloByMode,
-  chatModeForSave,
 } from './chat-input/ChatModeSelect'
 import ChatUserInput from './chat-input/ChatUserInput'
 import type { ChatUserInputProps } from './chat-input/ChatUserInput'
+import { resolveCliSelectedModel } from './chat-input/CliRuntimeControls'
 import { CliRuntimeControls } from './chat-input/CliRuntimeControls'
 import MentionableBadge, {
   selectBadgeMentionables,
 } from './chat-input/MentionableBadge'
 import type { SlashCommand } from './chat-input/plugins/mention/SkillSlashPlugin'
 import { editorStateToPlainText } from './chat-input/utils/editor-state-to-plain-text'
-import { ChatHeader } from './ChatHeader'
+import { AgentSwitcher, ChatHeader, type NativeHeaderSlots } from './ChatHeader'
 import {
   getDisplayedAssistantToolMessages,
   getSourceUserMessageIdForGroup,
@@ -106,6 +111,7 @@ import type {
 } from './ChatSessionController'
 import { ChatSessionController } from './ChatSessionController'
 import CliChatSurface from './CliChatSurface'
+import type { ChatContextUsage } from './ContextUsagePopover'
 import { useActiveViewState } from './hooks/useActiveViewState'
 import {
   useMobileChatViewContentClass,
@@ -113,9 +119,21 @@ import {
 } from './hooks/useMobileViewport'
 import { useSnippetEntries } from './hooks/useSnippetEntries'
 import { getInputOverlayReserveHeight } from './inputOverlayReserve'
+import { ProjectHomeBody, ProjectHomeHeader } from './projects/ProjectHome'
+import {
+  ProjectSettingsModal,
+  confirmDeleteProject,
+} from './projects/ProjectSettingsModal'
+import { useConversationProject } from './projects/useConversationProject'
 import type { QueryProgressState } from './QueryProgress'
-import SparklePanel, { type SparkleView } from './sparkle/SparklePanel'
+import { ChatSidebar, type ChatSidebarHandle } from './sidebar/ChatSidebar'
+import { useChatSidebarLayout } from './sidebar/useChatSidebarLayout'
 import { TodoListPanel } from './TodoListPanel'
+import {
+  type SubagentDetailRequest,
+  SubagentDetailRequestContext,
+  type SubagentDetailRequestContextValue,
+} from './tool-cards/subagentDetailRequest'
 import { useChatDomainActions } from './useChatDomainActions'
 import { useChatInputController } from './useChatInputController'
 import { useChatRuntimePreferences } from './useChatRuntimePreferences'
@@ -123,6 +141,8 @@ import { useChatRuntimeSnapshot } from './useChatRuntimeSnapshot'
 import { useChatStreamManager } from './useChatStreamManager'
 import { useChatTimelineReadModel } from './useChatTimelineReadModel'
 import { useCliRuntimeOrchestration } from './useCliRuntimeOrchestration'
+import { useContentEnterFade } from './useContentEnterFade'
+import type { ConversationActions } from './useConversationMenu'
 import { useYoloChatSession } from './useYoloChatSession'
 import { YoloChatSurface } from './YoloChatSurface'
 
@@ -194,19 +214,19 @@ export type ChatRef = {
   focusMessage: () => void
   focusMainInput: () => void
   submitMainInput: () => void
-  getCurrentConversationOverrides: () =>
-    | ConversationOverrideSettings
-    | undefined
-  getCurrentConversationModelId: () => string | undefined
   getRuntimeSnapshot: () => ChatRuntimeSnapshot
   /**
-   * Renames the currently active conversation. No-ops when there is no
-   * active persisted conversation to rename (e.g. a brand-new, not-yet-saved
-   * chat) — the pane-title inline editor (ChatView) only enters edit mode
-   * when a persisted conversation is active, so this guard is defense in
-   * depth rather than the primary gate.
+   * Puts the top bar's conversation title into inline edit mode (the pane
+   * menu's Rename). No-ops when there is no persisted conversation.
    */
-  renameCurrentConversation: (title: string) => Promise<void>
+  beginRenameCurrentConversation: () => void
+  /** Moves a conversation into a project, or out of one with `null`. */
+  moveConversationToProject: (
+    conversationId: string,
+    projectId: string | null,
+  ) => Promise<void>
+  /** Open a delegated subagent's detail view in this chat (#645). */
+  openSubagentDetail: (conversationId: string, source: TaskSource) => void
   /**
    * issue #567. Exports the currently active conversation to the
    * vault, mirroring the in-content export button's behavior — gated on the
@@ -248,6 +268,7 @@ export type ConversationMenuState = {
   persisted: boolean
   pinned: boolean
   canExport: boolean
+  projectId?: string
 }
 
 /**
@@ -262,21 +283,11 @@ export type ChatRuntimeSnapshot = {
   currentConversationId: string
   inputMessage: ChatUserMessage
   inputDraftRevision: number
-  conversationModelId: string
-  conversationAssistantId: string
-  chatMode: ChatMode
-  /** Persisted (never runtime-downgraded) chat mode — see `chatModeForSave`. */
-  persistedChatMode: ChatMode
-  yoloEnabled: boolean
-  reasoningLevel: ReasoningLevel
-  conversationOverrides: ConversationOverrideSettings | null
 }
 
 export type ChatProps = {
   cliRuntimeScope?: CliRuntimeScope
   selectedBlock?: MentionableBlockData
-  activeView?: 'chat' | 'composer'
-  onChangeView?: (view: 'chat' | 'composer') => void
   placement?: ChatLeafPlacement
   initialConversationId?: string
   /**
@@ -286,12 +297,14 @@ export type ChatProps = {
   seededRuntimeSnapshot?: ChatRuntimeSnapshot
   /** 每当影响 ChatRuntimeSnapshot 的 state 变化时上报当前快照。 */
   onRuntimeSnapshotChange?: (snapshot: ChatRuntimeSnapshot) => void
+  /** 顶部栏 ⋯：由 ChatView 弹出和标签页右键同一份的对话菜单 */
+  onOpenConversationMenu?: (anchor: HTMLElement) => void
+  /** 原生视图标题栏里留给顶部栏的挂载点，见 ChatView.ensureNativeHeaderSlots */
+  nativeHeader?: NativeHeaderSlots
   onConversationContextChange?: (context: {
     currentConversationId?: string
     currentConversationPersisted?: boolean
     currentConversationTitle?: string
-    currentModelId?: string
-    currentOverrides?: ConversationOverrideSettings
   }) => void
 }
 
@@ -346,6 +359,9 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     updateConversationTitle,
     toggleConversationPinned,
     generateConversationTitle,
+    setConversationProject,
+    clearConversationsProject,
+    placeConversation,
     chatList,
   } = useChatHistory()
   const chatManager = useChatManager()
@@ -359,26 +375,19 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
       chatMountedRef.current = false
     }
   }, [])
-  // seed 早于 useChatInputController：activeRuntimeId 直接消费本 state。会话
-  // 身份的唯一 owner 是下方构造的 ChatSessionController；这里只是它构造
-  // 前（早于 preferencesController 就绪）需要的一次性初始值，构造完成后
-  // `currentConversationId` 这个标识符改为从 controller 快照读取——写一次、
-  // 不再更新的种子 useState 没有 setter。
-  const [initialConversationId] = useState<string>(
-    () =>
+  // 视图打开时的会话。会话身份的唯一 owner 是下方构造的 ChatSessionController；
+  // 这里只是它和 preferencesController 构造时需要的一次性初始值。新生成的 id
+  // 是一个新对话：直接按全局默认建好偏好，而不是去对话目录里找一个不存在的文件
+  // ——带指定助手的选区动作会在视图挂载后立刻发送，此时偏好必须已经就位。
+  const [initialConversationId] = useState<string>(() => {
+    const existingConversationId =
       seededRuntimeSnapshot?.currentConversationId ??
-      props.initialConversationId ??
-      uuidv4(),
-  )
-  // ChatSessionController 要等 preferencesController（下方 useChatRuntimePreferences
-  // 的产出）就绪才能构造,但 useChatRuntimePreferences 本身在每次渲染都要读取
-  // 「当前」会话 id（推进 ConversationPreferencesController 内部的会话游标）。
-  // 用同一个 ref 承接：首次渲染 controller 尚未构造,退回 initialConversationId；
-  // 此后每次渲染 controller 已经从上一轮渲染起持续存在,直接读它的最新快照。
-  const sessionControllerRef = useRef<ChatSessionController | null>(null)
-  const currentConversationId =
-    sessionControllerRef.current?.getSnapshot().currentConversationId ??
-    initialConversationId
+      props.initialConversationId
+    if (existingConversationId) return existingConversationId
+    const newConversationId = uuidv4()
+    plugin.getConversationPreferencesStore().create(newConversationId)
+    return newConversationId
+  })
 
   // normalizeReasoningLevel / initialReasoningLevel / getReasoningLevelForModelId
   // 只依赖全局 settings（与 conversationAssistantId 等会话级偏好无关），提到
@@ -408,29 +417,12 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     settings.chatOptions.reasoningLevelByModelId,
   ])
 
-  const getReasoningLevelForModelId = useCallback(
-    (modelId?: string | null): ReasoningLevel => {
-      if (!modelId) return 'off'
-      const model = settings.chatModels.find((m) => m.id === modelId) ?? null
-      const rememberedLevel = normalizeReasoningLevel(
-        settings.chatOptions.reasoningLevelByModelId?.[modelId],
-      )
-      return rememberedLevel ?? getDefaultReasoningLevel(model)
-    },
-    [
-      normalizeReasoningLevel,
-      settings.chatModels,
-      settings.chatOptions.reasoningLevelByModelId,
-    ],
-  )
-
   const {
     activeRuntimeId,
     activeRuntimeIdRef,
     setRequestedRuntimeId,
     lastCliRuntimeIdRef,
     initialActiveRuntimeId,
-    initialCliModePreference,
     cliModeRequestGenerationRef,
     prePlanCliModeByConversationRef,
     runtimeNavigationGenerationRef,
@@ -440,28 +432,14 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     conversationAssistantId,
     reasoningLevel,
     chatMode,
-    persistedChatMode,
     yoloEnabled,
     yoloByMode,
-    conversationOverrides,
-    setConversationModelId,
-    setConversationAssistantId,
-    setReasoningLevel,
-    setChatMode,
-    setConversationOverrides,
-    conversationModelIdRef,
-    conversationReasoningLevelRef,
-    conversationAssistantIdRef,
-    conversationOverridesRef,
-    switchConversation,
 
-    persistReasoningLevelForModel,
     persistChatRuntimePreference,
-    applyAssistantDefaultModel,
     handleConversationAssistantSelect,
     handleChatModeChange,
     handleYoloChange,
-    onAssistantDefaultModelApplied,
+    onModelChanged,
 
     cliRuntimeSwitchLateStateRef,
     preferencesController,
@@ -475,44 +453,39 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     chatMountedRef,
     seededActiveRuntimeId: seededRuntimeSnapshot?.activeRuntimeId,
     hasInitialConversationId: props.initialConversationId !== undefined,
-    currentConversationId,
-    seededPreferences: seededRuntimeSnapshot
-      ? {
-          conversationModelId: seededRuntimeSnapshot.conversationModelId,
-          conversationAssistantId:
-            seededRuntimeSnapshot.conversationAssistantId,
-          reasoningLevel: seededRuntimeSnapshot.reasoningLevel,
-          chatMode: seededRuntimeSnapshot.chatMode,
-          persistedChatMode: seededRuntimeSnapshot.persistedChatMode,
-          yoloEnabled: seededRuntimeSnapshot.yoloEnabled,
-          conversationOverrides: seededRuntimeSnapshot.conversationOverrides,
-        }
-      : undefined,
-    initialReasoningLevel,
-    getReasoningLevelForModelId,
+    initialConversationId,
   })
-  const effectiveSettings = useMemo(
-    () => ({
-      ...settings,
-      currentAssistantId: conversationAssistantId,
-    }),
-    [conversationAssistantId, settings],
+  // An id the conversation remembers can name an assistant deleted since; the
+  // preferences hook re-points it, and until then the request runs as the
+  // default assistant rather than as no assistant at all.
+  const conversationAssistant = useMemo(
+    () =>
+      resolveAssistantOrDefault(settings.assistants, conversationAssistantId),
+    [conversationAssistantId, settings.assistants],
+  )
+  // 当前对话所属的项目。由 useConversationProject 在下方求出后写入，供 CLI
+  // 运行时在发送时读取。Agent 运行不读它：项目随运行输入在开跑时固定。
+  const conversationProjectRef = useRef<ChatProject | null>(null)
+  const getConversationProject = useCallback(
+    () => conversationProjectRef.current,
+    [],
   )
   const requestContextBuilder = useMemo(() => {
-    return new RequestContextBuilder(app, effectiveSettings, {
+    return new RequestContextBuilder(app, settings, conversationAssistant, {
       systemPromptSnapshotStore: agentService.getSystemPromptSnapshotStore(),
       getPromptSourceRevision: () =>
         agentService.getPromptSourceWatcher().getRevision(),
       promptSourcePathsCallback: (paths) =>
         agentService.getPromptSourceWatcher().setWatchedPaths(paths),
     })
-  }, [app, effectiveSettings, agentService])
-  // Recreated whenever `effectiveSettings` changes — ChatSessionController
+  }, [app, settings, conversationAssistant, agentService])
+  // Recreated whenever settings or the assistant change — ChatSessionController
   // reads it through this ref (never a captured reference) so a settings
   // change doesn't leave the controller calling a stale instance.
   const requestContextBuilderRef = useLatestRef(requestContextBuilder)
 
   const { file: activeFile, viewState: activeViewState } = useActiveViewState()
+  const reduceMotion = useReducedMotion()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const [containerElement, setContainerElement] =
     useState<HTMLDivElement | null>(null)
@@ -526,8 +499,10 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     containerElement,
     mobileKeyboardViewportHeight !== null,
   )
-  const [isWorkspaceWideHeader, setIsWorkspaceWideHeader] = useState(false)
-  const [workspaceWideHeaderHeight, setWorkspaceWideHeaderHeight] = useState(0)
+  // 侧边栏 + 对话容器的外壳。侧边栏是常驻列还是抽屉，按它的宽度判断。
+  const shellRef = useRef<HTMLDivElement | null>(null)
+  const sidebarLayout = useChatSidebarLayout(app, shellRef)
+  const sidebarHandleRef = useRef<ChatSidebarHandle | null>(null)
 
   const [queuedMessageEditState, setQueuedMessageEditState] = useState<{
     preservedInputMessage: ChatUserMessage
@@ -588,12 +563,13 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
       createOrUpdateConversationImmediatelyRef.current(...args),
     updateConversationTitle: (id, title) =>
       updateConversationTitleRef.current(id, title),
-    chatModeForSave,
     getRequestContextBuilder: () => requestContextBuilderRef.current,
     runConversation: (params, options) =>
       getSessionRunLateDeps().submitChatMutation.mutate(params, options),
     abortConversationRun: (conversationId) =>
       getSessionRunLateDeps().abortConversationRun(conversationId),
+    abortConversationSubagents: (conversationId) =>
+      subagentTaskRegistry.abortAllForConversation(conversationId),
     compactConversation: (messages) =>
       getSessionRunLateDeps().compactConversation(messages),
     generateConversationTitle: (...args) =>
@@ -611,6 +587,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     runtimeNavigationGenerationRef,
     getCliSubmitContext: () => cliSubmitContextRef.current,
   })
+  const sessionControllerRef = useRef<ChatSessionController | null>(null)
   const sessionController = (sessionControllerRef.current ??=
     new ChatSessionController(
       initialConversationId,
@@ -634,6 +611,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
   }, [sessionController])
 
   const {
+    currentConversationId,
     chatMessages,
     compactionState,
     pendingCompactionAnchorMessageId,
@@ -675,8 +653,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     assistantGroupBoundaryMessageIds,
     queuedMessageEditState,
     setQueuedMessageEditState,
-    getReasoningLevelForModelId,
-    persistReasoningLevelForModel,
   })
   const {
     inputMessage,
@@ -733,6 +709,29 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     Boolean(props.initialConversationId),
   )
   const untitledFallback = t('chat.untitledConversation', 'New chat')
+  const [subagentDetailRequest, setSubagentDetailRequest] =
+    useState<SubagentDetailRequest | null>(null)
+  const handleSubagentDetailRequestHandled = useCallback(() => {
+    setSubagentDetailRequest(null)
+  }, [])
+  // Exposed only while this chat shows the request's conversation: a request
+  // made before the conversation finished loading waits here until it has.
+  const subagentDetailRequestContextValue =
+    useMemo<SubagentDetailRequestContextValue | null>(
+      () =>
+        subagentDetailRequest &&
+        subagentDetailRequest.conversationId === currentConversationId
+          ? {
+              request: subagentDetailRequest,
+              handled: handleSubagentDetailRequestHandled,
+            }
+          : null,
+      [
+        currentConversationId,
+        handleSubagentDetailRequestHandled,
+        subagentDetailRequest,
+      ],
+    )
   const [editingAssistantMessageId, setEditingAssistantMessageId] = useState<
     string | null
   >(null)
@@ -765,25 +764,11 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
   })
 
   const isSidebarPlacement = props.placement === 'sidebar'
-  const activeView = isSidebarPlacement ? (props.activeView ?? 'chat') : 'chat'
-  const onChangeView = props.onChangeView
-  // Sparkle's main/settings split lives here because the gear that toggles it
-  // sits in the chat header, and the header and the panel are siblings.
-  const [sparkleView, setSparkleView] = useState<SparkleView>('main')
-  useEffect(() => {
-    // Leaving Sparkle drops you back on its content, not on its settings.
-    if (activeView !== 'composer') setSparkleView('main')
-  }, [activeView])
-  const handleSparkleBack = useCallback(() => setSparkleView('main'), [])
 
   const containerClassName = `yolo-chat-container${
     isSidebarPlacement
       ? ' yolo-chat-container--sidebar'
       : ' yolo-chat-container--centered'
-  }${
-    !isSidebarPlacement && isWorkspaceWideHeader
-      ? ' yolo-chat-container--workspace-wide-header'
-      : ''
   }${
     mobileKeyboardViewportHeight !== null
       ? ' yolo-chat-container--mobile-keyboard-managed'
@@ -791,11 +776,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
   }`
   const fontScale = settings.chatOptions.chatFontScale
   const containerStyle = {
-    ...(!isSidebarPlacement && isWorkspaceWideHeader
-      ? {
-          '--yolo-chat-workspace-header-height': `${workspaceWideHeaderHeight}px`,
-        }
-      : {}),
     ...(mobileKeyboardViewportHeight !== null
       ? {
           '--yolo-chat-mobile-viewport-height': `${mobileKeyboardViewportHeight}px`,
@@ -839,10 +819,19 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     [currentConversationModel],
   )
 
+  const effectiveCompactionState = useMemo(
+    () =>
+      compactionState.filter((entry) =>
+        chatMessages.some((message) => message.id === entry.anchorMessageId),
+      ),
+    [chatMessages, compactionState],
+  )
+
   const headerContextUsage = useMemo(() => {
     const contextUsage = getLatestAssistantContextUsage({
       messages: chatMessages,
       maxContextTokens: effectiveMaxContextTokens,
+      compactionState: effectiveCompactionState,
     })
     if (!contextUsage) {
       return null
@@ -855,7 +844,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         ? { cacheHitRate: contextUsage.cacheHitRate }
         : {}),
     }
-  }, [chatMessages, effectiveMaxContextTokens])
+  }, [chatMessages, effectiveMaxContextTokens, effectiveCompactionState])
 
   const chatTimelineReadModel = useChatTimelineReadModel({
     messages: chatMessages,
@@ -877,14 +866,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
       )
     })
   }, [activeBranchByUserMessageId, groupedChatMessages])
-
-  const effectiveCompactionState = useMemo(
-    () =>
-      compactionState.filter((entry) =>
-        chatMessages.some((message) => message.id === entry.anchorMessageId),
-      ),
-    [chatMessages, compactionState],
-  )
 
   useEffect(() => {
     setQueuedMessageEditState(null)
@@ -924,9 +905,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     cliPreferenceSettingsRef,
     syncCliConversationTitle,
     cliChatMode,
-    setCliChatMode,
     cliYoloEnabled,
-    setCliYoloEnabled,
     cliConversationController,
     setCliConversationController,
     cliConversationId,
@@ -966,7 +945,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     createOrTouchCliConversation,
     activeRuntimeId,
     initialActiveRuntimeId,
-    initialCliModePreference,
     activeRuntimeIdRef,
     setRequestedRuntimeId,
     lastCliRuntimeIdRef,
@@ -976,9 +954,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     seededCliSessionRef: seededRuntimeSnapshot?.cliSessionRef,
     seededCliConversationId: seededRuntimeSnapshot?.cliConversationId,
     currentConversationId,
-    conversationOverrides,
-    setConversationOverrides,
-    conversationOverridesRef,
+    preferencesStore: plugin.getConversationPreferencesStore(),
     reasoningLevel,
     getLatestInputMessage,
     replaceInputMessage,
@@ -987,6 +963,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     inputDraftRevisionRef,
     activeFile,
     activeViewState,
+    getConversationProject,
   })
 
   // handleRuntimeChange（useChatRuntimePreferences）依赖 CLI 编排 hook 就绪
@@ -997,8 +974,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     cliModelCatalog,
     setCliConversationController,
     setCliConversationId,
-    setCliChatMode,
-    setCliYoloEnabled,
     setHermesProfileId,
     transitionCliSession,
     activeHistoryConversationId,
@@ -1032,6 +1007,11 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
               runtimeId: activeRuntimeId,
               currentFile: activeFile,
               currentFileViewState: activeViewState,
+              firstTurn: isFirstCliTurn(
+                cliConversationController.getSnapshot().messages,
+              ),
+              project: conversationProjectRef.current,
+              settings,
             }),
           createOrTouchCliConversation,
           generateConversationTitle,
@@ -1042,19 +1022,17 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         }
       : null
 
-  // applyAssistantDefaultModel 触达输入层（写回草稿 reasoningLevel）的一次
-  // 性事件——由 controller 在 assistant 切换/chatMode 级联触发默认模型应用
-  // 时发出，这里连接到 setInputMessage。取代原
-  // ChatRuntimePreferencesLateState.setInputMessage 反向依赖。
+  // 换了模型（直接选、或选助手 / 进工具模式带出助手的模型）时，草稿里的
+  // reasoningLevel 跟随新模型。
   useEffect(
     () =>
-      onAssistantDefaultModelApplied((level: ReasoningLevel) => {
+      onModelChanged((level: ReasoningLevel) => {
         setInputMessage((prev) => ({
           ...prev,
           reasoningLevel: level,
         }))
       }),
-    [onAssistantDefaultModelApplied, setInputMessage],
+    [onModelChanged, setInputMessage],
   )
 
   const currentConversationPersisted = useMemo(
@@ -1064,6 +1042,23 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
       ),
     [activeHistoryConversationId, chatList],
   )
+  const { project: conversationProject, enterProject } = useConversationProject(
+    {
+      projects: settings.projects,
+      chatList,
+      conversationId: activeHistoryConversationId,
+      setConversationProject,
+    },
+  )
+  conversationProjectRef.current = conversationProject
+  const projectConversations = useMemo(
+    () =>
+      conversationProject
+        ? selectProjectConversations(chatList, conversationProject.id)
+        : [],
+    [chatList, conversationProject],
+  )
+
   const currentConversationTitle = useMemo(() => {
     const rawTitle = activeHistoryConversationId
       ? chatList.find(
@@ -1073,29 +1068,28 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     return getConversationDisplayTitle(rawTitle, untitledFallback)
   }, [activeHistoryConversationId, chatList, untitledFallback])
 
+  // 顶部栏标题的原地重命名；面板菜单的「重命名」也走这里
+  const [isRenamingTitle, setIsRenamingTitle] = useState(false)
+  useEffect(() => {
+    setIsRenamingTitle(false)
+  }, [activeHistoryConversationId])
+  const renameConversation = useCallback(
+    async (conversationId: string, title: string) => {
+      await updateConversationTitle(conversationId, title)
+      syncCliConversationTitle(conversationId, title)
+    },
+    [syncCliConversationTitle, updateConversationTitle],
+  )
+
   useEffect(() => {
     props.onConversationContextChange?.({
       currentConversationId: activeHistoryConversationId,
       currentConversationPersisted,
       currentConversationTitle,
-      currentModelId:
-        conversationModelId ??
-        (currentConversationId
-          ? conversationModelIdRef.current.get(currentConversationId)
-          : undefined),
-      currentOverrides:
-        conversationOverrides === null
-          ? undefined
-          : (conversationOverrides ??
-            (currentConversationId
-              ? conversationOverridesRef.current.get(currentConversationId)
-              : undefined)),
     })
   }, [
     currentConversationTitle,
     currentConversationPersisted,
-    conversationModelId,
-    conversationOverrides,
     activeHistoryConversationId,
     props.onConversationContextChange,
   ])
@@ -1208,13 +1202,12 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     requestContextBuilder,
     currentConversationId,
     cancelRuntimeRun,
-    conversationOverrides: conversationOverrides ?? undefined,
     modelId: conversationModelId,
     chatMode,
-    yoloEnabled,
     currentFileOverride,
     currentFileViewState: activeViewState,
     assistantIdOverride: conversationAssistantId,
+    conversationProject,
     compaction: effectiveCompactionState,
   })
   const isCurrentConversationRunActive = currentConversationRunSummary.isActive
@@ -1254,7 +1247,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     createOrTouchCliConversation,
     getConversationById,
     chatList,
-    submitChatMutation,
     chatMessagesStateRef,
     chatMessages,
     setChatMessages,
@@ -1269,20 +1261,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     messageModelMap,
     setMessageModelMap,
     setMessageReasoningMap,
-    conversationOverrides,
-    setConversationOverrides,
-    conversationOverridesRef,
-    conversationModelId,
-    conversationModelIdRef,
-    conversationAssistantId,
-    conversationAssistantIdRef,
-    reasoningLevel,
-    conversationReasoningLevelRef,
-    setChatMode,
-    persistedChatMode,
-    yoloEnabled,
-    switchConversation,
-    selectedAssistant,
     setCompactionState,
     setPendingCompactionAnchorMessageId,
     setEditingAssistantMessageId,
@@ -1297,7 +1275,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     setFocusedMessageId,
     releaseHighlightIds,
     normalizeReasoningLevel,
-    getReasoningLevelForModelId,
     persistChatRuntimePreference,
     cliRuntimeScope,
     cliRuntimeAvailable,
@@ -1309,8 +1286,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     runtimeNavigationGenerationRef,
     chatMountedRef,
     prePlanCliModeByConversationRef,
-    setCliChatMode,
-    setCliYoloEnabled,
     setCliConversationController,
     setCliConversationId,
     hermesProfileId,
@@ -1335,18 +1310,16 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     setChatMessages,
     currentConversationId,
     isCurrentConversationRunActive,
-    conversationOverrides,
     conversationModelId,
     chatMode,
-    yoloEnabled,
     effectiveCompactionState,
     setCompactionState,
     assistantGroupBoundaryMessageIds,
     activeBranchByUserMessageIdRef,
     messageModelMap,
     reasoningLevel,
-    conversationReasoningLevelRef,
     selectedAssistant,
+    conversationProject,
     setQueryProgress,
     setUndoingEditSummaryTarget,
     activeApplyRequestKey,
@@ -1367,22 +1340,17 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     normalizeReasoningLevel,
   })
 
-  // issue #567：history 弹层的「打开」能力提升给 ChatRef.openChatHistory
-  // 调用——见 ChatListDropdown 的 openHandleRef 文档注释，避免受控 prop / ref
-  // 转发的更大改动。
-  const historyDropdownOpenRef = useRef<(() => void) | null>(null)
-
   // issue #567：删除会话的清理（CLI overlay 移除）+ 后续会话切换逻辑，
   // 从 ChatHeader 内联的 onDelete 下沉到这里，供 ChatHeader（任意历史条目）
   // 与 ChatRef.deleteCurrentConversation（当前会话，⋯ 窗格菜单走这条）共用。
   const deleteConversationWithCleanup = useCallback(
     async (conversationId: string) => {
-      const conversation = await getConversationById(conversationId)
+      const cliSession = chatList.find(
+        (chat) => chat.id === conversationId,
+      )?.cliSession
       await deleteConversation(conversationId)
-      if (conversation?.cliSession && cliRuntimeScope) {
-        await cliRuntimeScope.sessionService.removeOverlay(
-          conversation.cliSession,
-        )
+      if (cliSession && cliRuntimeScope) {
+        await cliRuntimeScope.sessionService.removeOverlay(cliSession)
       }
       if (conversationId !== activeHistoryConversationId) {
         return
@@ -1401,7 +1369,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
       }
     },
     [
-      getConversationById,
       deleteConversation,
       cliRuntimeScope,
       activeHistoryConversationId,
@@ -1465,13 +1432,6 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     inputMessage,
     getLatestInputMessage,
     inputDraftRevisionRef,
-    conversationModelId,
-    conversationAssistantId,
-    chatMode,
-    persistedChatMode,
-    yoloEnabled,
-    reasoningLevel,
-    conversationOverrides,
   })
 
   useEffect(() => {
@@ -1522,17 +1482,9 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         flushSync(() => {
           if (overrideAssistant) {
             if (activeRuntimeIdRef.current === 'yolo') {
-              setConversationAssistantId(overrideAssistant.id)
-              conversationAssistantIdRef.current.set(
-                currentConversationId,
-                overrideAssistant.id,
-              )
-              applyAssistantDefaultModel(
-                resolveAssistantModelId(
-                  overrideAssistant.modelId,
-                  settings.chatModelId,
-                ),
-              )
+              preferencesController.selectAssistant(overrideAssistant.id, {
+                rememberAsDefault: false,
+              })
             }
           }
           upsertSelectionMentionableInMainInput(mentionable)
@@ -1578,44 +1530,23 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     focusMessage,
     focusMainInput,
     submitMainInput,
-    getCurrentConversationOverrides: () => {
-      if (conversationOverrides) {
-        return conversationOverrides
-      }
-      if (!currentConversationId) {
-        return undefined
-      }
-      const stored = conversationOverridesRef.current.get(currentConversationId)
-      return stored ?? undefined
-    },
-    getCurrentConversationModelId: () => {
-      if (conversationModelId) {
-        return conversationModelId
-      }
-      if (!currentConversationId) {
-        return undefined
-      }
-      return conversationModelIdRef.current.get(currentConversationId)
-    },
     getRuntimeSnapshot: () => buildRuntimeSnapshot(),
-    renameCurrentConversation: async (title: string) => {
-      const trimmedTitle = title.trim()
-      if (
-        !trimmedTitle ||
-        !activeHistoryConversationId ||
-        !currentConversationPersisted
-      ) {
-        return
-      }
-      await updateConversationTitle(activeHistoryConversationId, trimmedTitle)
-      syncCliConversationTitle(activeHistoryConversationId, trimmedTitle)
+    openSubagentDetail: (conversationId: string, source: TaskSource) => {
+      setSubagentDetailRequest({ conversationId, source })
+    },
+    beginRenameCurrentConversation: () => {
+      if (!currentConversationPersisted) return
+      setIsRenamingTitle(true)
+    },
+    moveConversationToProject: async (conversationId, projectId) => {
+      await setConversationProject(conversationId, projectId)
     },
     exportCurrentConversation: () => {
       if (!RUNTIME_CAPABILITIES[activeRuntimeId].supportsVaultExport) return
       handleExportChatToVault(currentConversationId)
     },
     openChatHistory: () => {
-      historyDropdownOpenRef.current?.()
+      sidebarHandleRef.current?.openSearch()
     },
     getCurrentConversationMenuState: () => ({
       conversationId: activeHistoryConversationId,
@@ -1624,6 +1555,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         chatList.find((chat) => chat.id === activeHistoryConversationId)
           ?.isPinned ?? false,
       canExport: RUNTIME_CAPABILITIES[activeRuntimeId].supportsVaultExport,
+      projectId: conversationProject?.id,
     }),
     toggleCurrentConversationPinned: async () => {
       if (!activeHistoryConversationId || !currentConversationPersisted) {
@@ -1639,41 +1571,172 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     },
   }))
 
-  const header = (
-    <ChatHeader
-      isSidebarPlacement={isSidebarPlacement}
-      activeView={activeView}
-      onChangeView={onChangeView}
-      sparkleView={sparkleView}
-      onChangeSparkleView={setSparkleView}
-      activeRuntimeId={activeRuntimeId}
-      handleRuntimeChange={handleRuntimeChange}
-      lastCliRuntimeIdRef={lastCliRuntimeIdRef}
-      cliRuntimeAvailable={cliRuntimeAvailable}
-      cliRuntimeScope={cliRuntimeScope}
-      chatMode={chatMode}
-      containerRef={containerRef}
-      isWorkspaceWideHeader={isWorkspaceWideHeader}
-      setIsWorkspaceWideHeader={setIsWorkspaceWideHeader}
-      setWorkspaceWideHeaderHeight={setWorkspaceWideHeaderHeight}
-      conversationAssistantId={conversationAssistantId}
-      handleConversationAssistantSelect={handleConversationAssistantSelect}
-      hermesProfileId={hermesProfileId}
-      handleHermesProfileSelect={switchHermesProfile}
-      handleNewChat={handleNewChat}
-      handleExportChatToVault={handleExportChatToVault}
-      currentConversationId={currentConversationId}
+  const canUseCliRuntime = cliRuntimeAvailable && cliRuntimeScope !== undefined
+  const { currentAgent, switchAgent, startNewChatWithAgent } =
+    useAgentSwitching({
+      activeRuntimeId,
+      conversationAssistantId,
+      hermesProfileId,
+      canUseCliRuntime,
+      handleRuntimeChange,
+      handleNewChat,
+      selectAssistant: handleConversationAssistantSelect,
+      switchHermesProfile,
+    })
+
+  // 进入项目：用项目的默认 Agent 开一个归入该项目的新对话。默认 Agent 已不
+  // 存在或此刻用不了时，就用当前 Agent。
+  const openProject = useCallback(
+    (project: ChatProject) => {
+      // 已经停在这个项目的主页上（项目里还没落盘的新对话），不再重开一个：
+      // 重开会换掉对话、清掉输入框里的草稿，并把 Agent 重置回项目默认
+      if (
+        !currentConversationPersisted &&
+        conversationProjectRef.current?.id === project.id
+      ) {
+        focusMainInput()
+        return
+      }
+      enterProject(project.id)
+      const ref = project.defaultAgent
+        ? parseAgentRef(project.defaultAgent)
+        : null
+      const usable =
+        ref &&
+        (ref.kind === 'assistant'
+          ? settings.assistants.some(
+              (assistant) => assistant.id === ref.assistantId,
+            )
+          : canUseCliRuntime)
+      if (ref && usable) {
+        startNewChatWithAgent(ref)
+      } else {
+        handleNewChat()
+      }
+      // YOLO 的新对话会换一个自动聚焦的输入框；CLI 的沿用现有的，要在这里聚焦
+      focusMainInput()
+    },
+    [
+      canUseCliRuntime,
+      currentConversationPersisted,
+      enterProject,
+      focusMainInput,
+      handleNewChat,
+      settings.assistants,
+      startNewChatWithAgent,
+    ],
+  )
+
+  const startGlobalNewChat = useCallback(() => {
+    enterProject(null)
+    handleNewChat()
+  }, [enterProject, handleNewChat])
+
+  const startGlobalNewChatWithAgent = useCallback(
+    (ref: AgentRef) => {
+      enterProject(null)
+      startNewChatWithAgent(ref)
+    },
+    [enterProject, startNewChatWithAgent],
+  )
+
+  const deleteProject = useCallback(
+    async (project: ChatProject) => {
+      await clearConversationsProject(project.id)
+      await setSettings({
+        ...settings,
+        projects: (settings.projects ?? []).filter(
+          (item) => item.id !== project.id,
+        ),
+      })
+    },
+    [clearConversationsProject, setSettings, settings],
+  )
+
+  // 新建 / 编辑项目。新建保存后直接进入这个项目。
+  const openProjectSettings = useCallback(
+    (project?: ChatProject) => {
+      new ProjectSettingsModal(app, plugin, {
+        project,
+        cliRuntimeScope: canUseCliRuntime ? cliRuntimeScope : undefined,
+        onSaved: (saved) => {
+          if (!project) openProject(saved)
+        },
+        onDelete: (deleted) => {
+          void deleteProject(deleted).catch((error: unknown) => {
+            console.error('Failed to delete project', error)
+          })
+        },
+      }).open()
+    },
+    [
+      app,
+      canUseCliRuntime,
+      cliRuntimeScope,
+      deleteProject,
+      openProject,
+      plugin,
+    ],
+  )
+
+  const retryConversationTitle = useCallback(
+    async (conversationId: string) => {
+      const conversation = await getConversationById(conversationId)
+      if (!conversation) {
+        console.error(
+          'Failed to retry conversation title generation: conversation not found',
+          { conversationId },
+        )
+        return
+      }
+      const title = await generateConversationTitle(
+        conversationId,
+        conversation.messages,
+        { force: true },
+      )
+      if (title) syncCliConversationTitle(conversationId, title)
+    },
+    [generateConversationTitle, getConversationById, syncCliConversationTitle],
+  )
+
+  // 一条对话列在哪里——侧边栏、项目主页——都是同一组动作
+  const conversationActions: ConversationActions = {
+    onMoveToProject: setConversationProject,
+    onDeleteConversation: deleteConversationWithCleanup,
+    onUpdateTitle: renameConversation,
+    onRetryTitle: retryConversationTitle,
+    onExportConversation: handleExportChatToVault,
+  }
+  const sidebar = (
+    <ChatSidebar
+      layout={sidebarLayout.layout}
+      drawerOpen={sidebarLayout.drawerOpen}
+      onCloseDrawer={sidebarLayout.closeDrawer}
+      onToggle={sidebarLayout.toggle}
+      registerSidebar={sidebarLayout.registerSidebar}
+      resizeHandleProps={sidebarLayout.resizeHandleProps}
+      onNewChat={startGlobalNewChat}
+      onNewChatWithAgent={startGlobalNewChatWithAgent}
+      projects={settings.projects}
+      currentProjectId={conversationProject?.id}
+      onOpenProject={openProject}
+      onOpenProjectSettings={openProjectSettings}
+      onDeleteProject={(project) =>
+        confirmDeleteProject(app, t, () => {
+          void deleteProject(project).catch((error: unknown) => {
+            console.error('Failed to delete project', error)
+          })
+        })
+      }
+      onPlaceConversation={placeConversation}
+      cliRuntimeScope={canUseCliRuntime ? cliRuntimeScope : undefined}
       chatList={chatList}
-      activeHistoryConversationId={activeHistoryConversationId}
+      currentConversationId={activeHistoryConversationId}
       runSummariesByConversationId={runSummariesByConversationId}
-      handleLoadConversation={handleLoadConversation}
-      getConversationById={getConversationById}
-      deleteConversationWithCleanup={deleteConversationWithCleanup}
-      updateConversationTitle={updateConversationTitle}
-      syncCliConversationTitle={syncCliConversationTitle}
-      toggleConversationPinned={toggleConversationPinned}
-      generateConversationTitle={generateConversationTitle}
-      historyOpenHandleRef={historyDropdownOpenRef}
+      onSelectConversation={handleLoadConversation}
+      conversationActions={conversationActions}
+      onTogglePinned={toggleConversationPinned}
+      handleRef={sidebarHandleRef}
     />
   )
 
@@ -1711,7 +1774,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     return buildContextBreakdownInputsRef.current(chatMessagesStateRef.current)
   }, [buildContextBreakdownInputsRef])
 
-  const mainInputContextUsage = useMemo<ChatUserInputProps['contextUsage']>(
+  const mainInputContextUsage = useMemo<ChatContextUsage | undefined>(
     () =>
       headerContextUsage
         ? {
@@ -1726,9 +1789,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         : undefined,
     [headerContextUsage, buildMainInputContextBreakdownInputs, t],
   )
-  const cliInputContextUsage = useMemo<
-    ChatUserInputProps['contextUsage']
-  >(() => {
+  const cliInputContextUsage = useMemo<ChatContextUsage | undefined>(() => {
     const usage = activeCliConversationSnapshot?.contextUsage
     if (!usage) return undefined
     return {
@@ -1743,6 +1804,7 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
         : {}),
     }
   }, [activeCliConversationSnapshot?.contextUsage, t])
+
   // `/` 菜单按运行时 capability 组装原生动作条目：supportsContextCompaction
   // 贡献压缩上下文，hasPluginManagement 贡献插件管理，hasNativeMcpPanel
   // 贡献 MCP 状态；hermes 仅支持压缩上下文（`/compress`），无插件管理与 MCP 状态。
@@ -1804,26 +1866,128 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
   const currentModuleModeOption = isModuleChatMode(chatMode)
     ? moduleModeOptions.find((option) => option.value === chatMode)
     : undefined
-  const emptyStateModuleContent = currentModuleModeOption
-    ? {
-        title: currentModuleModeOption.label,
-        description: currentModuleModeOption.description ?? '',
-        icon: (
-          <ObsidianIcon
-            name={currentModuleModeOption.icon}
-            className="yolo-chat-empty-state-module-icon"
+  // 项目主页：页头作为空状态放在输入框上方；主体（对话列表与右栏）在宽屏时
+  // 放到输入框下方的空白区域，窄屏时接在页头下面
+  const projectHomeHeader = conversationProject ? (
+    <ProjectHomeHeader
+      project={conversationProject}
+      conversations={projectConversations}
+      runSummariesByConversationId={runSummariesByConversationId}
+      onOpenSettings={() => openProjectSettings(conversationProject)}
+      agentSwitcher={
+        isSidebarPlacement ? undefined : (
+          <AgentSwitcher
+            currentAgent={currentAgent}
+            onSwitchAgent={switchAgent}
+            cliRuntimeScope={canUseCliRuntime ? cliRuntimeScope : undefined}
+            className="yolo-project-home-agent"
+            align="end"
           />
+        )
+      }
+    />
+  ) : null
+  const projectHomeBody = conversationProject ? (
+    <ProjectHomeBody
+      project={conversationProject}
+      conversations={projectConversations}
+      runSummariesByConversationId={runSummariesByConversationId}
+      onSelectConversation={(conversationId) =>
+        void handleLoadConversation(conversationId)
+      }
+      projects={settings.projects}
+      conversationActions={conversationActions}
+    />
+  ) : null
+  const emptyStateOverride = conversationProject
+    ? {
+        content: isSidebarPlacement ? (
+          <>
+            {projectHomeHeader}
+            {projectHomeBody}
+          </>
+        ) : (
+          projectHomeHeader
         ),
       }
-    : undefined
+    : currentModuleModeOption
+      ? {
+          title: currentModuleModeOption.label,
+          description: currentModuleModeOption.description ?? '',
+          icon: (
+            <ObsidianIcon
+              name={currentModuleModeOption.icon}
+              className="yolo-chat-empty-state-module-icon"
+            />
+          ),
+        }
+      : undefined
   const isCliRuntimeActive = isCliRuntime(activeRuntimeId)
-  // Main-input display/config differences are looked up from the static
-  // capability table rather than branched inline; only "which data source" ternaries stay here.
-  const mainInputCapabilities = RUNTIME_CAPABILITIES[activeRuntimeId]
   const activeSurfaceEmpty = isCliRuntimeActive
     ? (activeCliConversationSnapshot?.messages.length ?? 0) === 0 &&
       !isCliRunActive
     : showEmptyState
+  // 宽屏的项目主页：主体在输入框下方，Agent 选择器在输入框右上角（窄屏时项目
+  // 主页整页在输入框上方滚动，选择器留在顶部栏）
+  const isWideProjectHome =
+    conversationProject !== null && activeSurfaceEmpty && !isSidebarPlacement
+  // 宽屏的项目主页整页滚动，滚动的是对话容器自己。容器不随对话重新挂载，换到
+  // 另一个项目主页时从头开始
+  useLayoutEffect(() => {
+    if (isWideProjectHome && containerElement) containerElement.scrollTop = 0
+  }, [activeHistoryConversationId, containerElement, isWideProjectHome])
+  useContentEnterFade(
+    containerElement,
+    {
+      empty: activeSurfaceEmpty,
+      projectId: conversationProject?.id ?? null,
+      conversationId: activeHistoryConversationId,
+    },
+    reduceMotion ?? false,
+  )
+
+  // 顶部栏 Agent 胶囊里跟在名字后面的模型：YOLO 用对话当前模型，CLI 用会话
+  // 配置里实际生效的模型（和输入框模型选择器同一口径）
+  const headerModelLabel = isCliRuntimeActive
+    ? (resolveCliSelectedModel(
+        activeCliConversationSnapshot?.configuration ?? null,
+        cliModelCatalog.get(activeRuntimeId),
+      ).selected?.label ?? null)
+    : currentConversationModel
+      ? (currentConversationModel.name ?? currentConversationModel.model)
+      : null
+  const header = (
+    <ChatHeader
+      isSidebarPlacement={isSidebarPlacement}
+      nativeHeader={props.nativeHeader}
+      currentAgent={currentAgent}
+      onSwitchAgent={switchAgent}
+      cliRuntimeScope={canUseCliRuntime ? cliRuntimeScope : undefined}
+      modelLabel={headerModelLabel}
+      showAgentSwitcher={!isWideProjectHome}
+      title={currentConversationTitle}
+      canRename={currentConversationPersisted}
+      renaming={isRenamingTitle}
+      onRenamingChange={setIsRenamingTitle}
+      onRename={(title) =>
+        renameConversation(activeHistoryConversationId, title)
+      }
+      project={conversationProject}
+      onOpenProject={openProject}
+      onOpenMenu={props.onOpenConversationMenu}
+      contextUsage={
+        isCliRuntimeActive ? cliInputContextUsage : mainInputContextUsage
+      }
+      handleNewChat={handleNewChat}
+      onOpenSidebar={
+        sidebarLayout.layout === 'drawer' ? sidebarLayout.toggle : undefined
+      }
+    />
+  )
+
+  // Main-input display/config differences are looked up from the static
+  // capability table rather than branched inline; only "which data source" ternaries stay here.
+  const mainInputCapabilities = RUNTIME_CAPABILITIES[activeRuntimeId]
   const mainInputFooter = (
     <div className="yolo-chat-input-wrapper">
       <div ref={setInputOverlayElement} className="yolo-chat-input-overlay">
@@ -1867,7 +2031,12 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
                           preservedInputMessage: getLatestInputMessage(),
                           preservedReasoningLevel,
                         })
-                        setReasoningLevel(editingReasoningLevel)
+                        // Puts back the level the queued message was sent
+                        // with; not a new choice to remember for the model.
+                        preferencesController.setReasoningLevel(
+                          editingReasoningLevel,
+                          { rememberAsDefault: false },
+                        )
                         replaceInputMessage({
                           ...removed,
                           timeContext: undefined,
@@ -2042,10 +2211,9 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
             : false
         }
         onAbort={handleMainInputAbort}
-        contextUsage={
-          isCliRuntimeActive ? cliInputContextUsage : mainInputContextUsage
+        showQuickAccess={
+          activeSurfaceEmpty && !isSidebarPlacement && !conversationProject
         }
-        showQuickAccess={activeSurfaceEmpty && !isSidebarPlacement}
         quickAccessSkillEntries={
           isCliRuntimeActive ? [] : quickAccessSkillEntries
         }
@@ -2059,134 +2227,146 @@ const Chat = forwardRef<ChatRef, ChatProps>((props, ref) => {
     // 让 markdown 渲染链底部的叶子不必依赖 plugin context。
     <AssistantRenderStreamProvider access={agentService}>
       <div
-        ref={handleContainerRef}
-        className={`${containerClassName}${
-          activeSurfaceEmpty ? ' yolo-chat-container--empty-state' : ''
-        }`}
-        style={containerStyle}
+        ref={shellRef}
+        className={`yolo-chat-shell yolo-chat-shell--${sidebarLayout.layout}`}
       >
-        {header}
-        {activeView === 'composer' ? (
-          <div className="yolo-chat-composer-wrapper">
-            <SparklePanel
-              view={sparkleView}
-              onBack={handleSparkleBack}
-              onNavigateChat={() => onChangeView?.('chat')}
-            />
-          </div>
-        ) : isCliRuntimeActive &&
+        {sidebar}
+        <div
+          ref={handleContainerRef}
+          className={`${containerClassName}${
+            activeSurfaceEmpty ? ' yolo-chat-container--empty-state' : ''
+          }${
+            isWideProjectHome
+              ? ' yolo-chat-container--project-home yolo-scrollbar-autohide'
+              : ''
+          }`}
+          style={containerStyle}
+        >
+          {header}
+          {isCliRuntimeActive &&
           cliConversationController &&
           activeCliConversationSnapshot &&
           cliRuntimeScope ? (
-          <CliChatSurface
-            key={activeCliConversationSnapshot.surfaceId}
-            snapshot={activeCliConversationSnapshot}
-            cliRuntimeScope={cliRuntimeScope}
-            presentedDraft={cliOperationSnapshot?.presentedDraft ?? null}
-            showEmptyState={activeSurfaceEmpty}
-            actions={
-              cliChatRuntimeActions ?? cliRuntimeScope.chatRuntimeActions
-            }
-            footerContent={mainInputFooter}
-            emptyStateWorkspaceTitle={workspaceEmptyStateTitle}
-            onRewriteUserMessage={handleCliUserMessageRewrite}
-            onPresentedDraftHandled={consumePresentedCliDraft}
-            cachedModels={cliModelCatalog.get(activeRuntimeId) ?? []}
-            assistantQuotes={inputMessage.mentionables.filter(
-              (mentionable): mentionable is MentionableAssistantQuote =>
-                mentionable.type === 'assistant-quote',
-            )}
-            onQuoteAssistantSelection={handleQuoteAssistantSelection}
-            onDeleteAssistantQuote={handleDeleteAssistantQuote}
-          />
-        ) : (
-          <YoloChatSurface
-            chatMode={chatMode}
-            yoloEnabled={yoloEnabled}
-            showEmptyState={showEmptyState}
-            currentConversationId={currentConversationId}
-            editingAssistantMessageId={editingAssistantMessageId}
-            setEditingAssistantMessageId={setEditingAssistantMessageId}
-            emptyStateWorkspaceTitle={workspaceEmptyStateTitle}
-            emptyStateModuleContent={emptyStateModuleContent}
-            bottomSpacerHeight={inputOverlayHeight}
-            footerContent={mainInputFooter}
-            runtimeActions={runtimeActions}
-            autoScrollToBottomRef={autoScrollToBottomRef}
-            forceScrollToBottomRef={forceScrollToBottomRef}
-            chatMessages={chatMessages}
-            chatMessagesStateRef={chatMessagesStateRef}
-            chatTimelineReadModel={chatTimelineReadModel}
-            activeBranchByUserMessageId={activeBranchByUserMessageId}
-            activeBranchByUserMessageIdRef={activeBranchByUserMessageIdRef}
-            setActiveBranchByUserMessageId={setActiveBranchByUserMessageId}
-            effectiveCompactionState={effectiveCompactionState}
-            pendingCompactionAnchorMessageId={pendingCompactionAnchorMessageId}
-            queryProgress={queryProgress}
-            currentConversationRunSummary={currentConversationRunSummary}
-            isCurrentConversationRunActive={isCurrentConversationRunActive}
-            isApplying={applyMutation.isPending}
-            activeApplyRequestKey={activeApplyRequestKey}
-            undoingEditSummaryTarget={undoingEditSummaryTarget}
-            messageModelMap={messageModelMap}
-            setMessageModelMap={setMessageModelMap}
-            messageReasoningMap={messageReasoningMap}
-            setMessageReasoningMap={setMessageReasoningMap}
-            setChatMessages={setChatMessages}
-            conversationModelId={conversationModelId}
-            setConversationModelId={setConversationModelId}
-            conversationModelIdRef={conversationModelIdRef}
-            conversationAssistantId={conversationAssistantId}
-            reasoningLevel={reasoningLevel}
-            setReasoningLevel={setReasoningLevel}
-            conversationReasoningLevelRef={conversationReasoningLevelRef}
-            selectedAssistantTimeContextEnabled={
-              selectedAssistantTimeContextEnabled
-            }
-            getReasoningLevelForModelId={getReasoningLevelForModelId}
-            persistReasoningLevelForModel={persistReasoningLevelForModel}
-            normalizeReasoningLevel={normalizeReasoningLevel}
-            setInputMessage={setInputMessage}
-            focusedMessageId={focusedMessageId}
-            setFocusedMessageId={setFocusedMessageId}
-            inputMessageId={inputMessage.id}
-            activeAssistantQuotes={activeAssistantQuotes}
-            chatUserInputRefs={chatUserInputRefs}
-            registerChatUserInputRef={registerChatUserInputRef}
-            handleQuoteAssistantSelection={handleQuoteAssistantSelection}
-            handleDeleteAssistantQuote={handleDeleteAssistantQuote}
-            releaseHighlightIds={releaseHighlightIds}
-            persistActiveBranchSelection={persistActiveBranchSelection}
-            updateHistoricalUserMessage={updateHistoricalUserMessage}
-            finalizeHistoricalUserMessageEdit={
-              finalizeHistoricalUserMessageEdit
-            }
-            dismissHistoricalUserMessage={dismissHistoricalUserMessage}
-            handleAssistantMessageEditSave={handleAssistantMessageEditSave}
-            handleAssistantMessageEditCancel={handleAssistantMessageEditCancel}
-            handleAssistantMessageGroupDelete={
-              handleAssistantMessageGroupDelete
-            }
-            handleHistoricalUserMessageDelete={
-              handleHistoricalUserMessageDelete
-            }
-            handleAssistantMessageGroupBranch={
-              handleAssistantMessageGroupBranch
-            }
-            handleChatModeChange={handleChatModeChange}
-            handleUserMessageSubmit={handleUserMessageSubmit}
-            handleRecoverPendingToolCall={handleRecoverPendingToolCall}
-            handleRecoverAnswerUserQuestion={handleRecoverAnswerUserQuestion}
-            handleAssistantMessageGroupRetry={handleAssistantMessageGroupRetry}
-            handleAssistantErrorContinue={handleAssistantErrorContinue}
-            handleApply={handleApply}
-            handleUndoEditSummary={handleUndoEditSummary}
-            handleOpenEditSummaryFile={handleOpenEditSummaryFile}
-            handleToolMessageUpdate={handleToolMessageUpdate}
-            handleToolCallResponseUpdate={handleToolCallResponseUpdate}
-            handleContinueResponse={handleContinueResponse}
-          />
-        )}
+            <CliChatSurface
+              key={activeCliConversationSnapshot.surfaceId}
+              snapshot={activeCliConversationSnapshot}
+              cliRuntimeScope={cliRuntimeScope}
+              presentedDraft={cliOperationSnapshot?.presentedDraft ?? null}
+              showEmptyState={activeSurfaceEmpty}
+              actions={
+                cliChatRuntimeActions ?? cliRuntimeScope.chatRuntimeActions
+              }
+              footerContent={mainInputFooter}
+              emptyStateWorkspaceTitle={workspaceEmptyStateTitle}
+              emptyStateOverride={emptyStateOverride}
+              onRewriteUserMessage={handleCliUserMessageRewrite}
+              onPresentedDraftHandled={consumePresentedCliDraft}
+              cachedModels={cliModelCatalog.get(activeRuntimeId) ?? []}
+              assistantQuotes={inputMessage.mentionables.filter(
+                (mentionable): mentionable is MentionableAssistantQuote =>
+                  mentionable.type === 'assistant-quote',
+              )}
+              onQuoteAssistantSelection={handleQuoteAssistantSelection}
+              onDeleteAssistantQuote={handleDeleteAssistantQuote}
+            />
+          ) : (
+            <SubagentDetailRequestContext.Provider
+              value={subagentDetailRequestContextValue}
+            >
+              <YoloChatSurface
+                chatMode={chatMode}
+                yoloEnabled={yoloEnabled}
+                showEmptyState={showEmptyState}
+                currentConversationId={currentConversationId}
+                editingAssistantMessageId={editingAssistantMessageId}
+                setEditingAssistantMessageId={setEditingAssistantMessageId}
+                emptyStateWorkspaceTitle={workspaceEmptyStateTitle}
+                emptyStateOverride={emptyStateOverride}
+                bottomSpacerHeight={inputOverlayHeight}
+                footerContent={mainInputFooter}
+                runtimeActions={runtimeActions}
+                autoScrollToBottomRef={autoScrollToBottomRef}
+                forceScrollToBottomRef={forceScrollToBottomRef}
+                chatMessages={chatMessages}
+                chatMessagesStateRef={chatMessagesStateRef}
+                chatTimelineReadModel={chatTimelineReadModel}
+                activeBranchByUserMessageId={activeBranchByUserMessageId}
+                activeBranchByUserMessageIdRef={activeBranchByUserMessageIdRef}
+                setActiveBranchByUserMessageId={setActiveBranchByUserMessageId}
+                effectiveCompactionState={effectiveCompactionState}
+                pendingCompactionAnchorMessageId={
+                  pendingCompactionAnchorMessageId
+                }
+                queryProgress={queryProgress}
+                currentConversationRunSummary={currentConversationRunSummary}
+                isCurrentConversationRunActive={isCurrentConversationRunActive}
+                isApplying={applyMutation.isPending}
+                activeApplyRequestKey={activeApplyRequestKey}
+                undoingEditSummaryTarget={undoingEditSummaryTarget}
+                messageModelMap={messageModelMap}
+                setMessageModelMap={setMessageModelMap}
+                messageReasoningMap={messageReasoningMap}
+                setMessageReasoningMap={setMessageReasoningMap}
+                setChatMessages={setChatMessages}
+                conversationModelId={conversationModelId}
+                conversationAssistantId={conversationAssistantId}
+                reasoningLevel={reasoningLevel}
+                preferencesController={preferencesController}
+                selectedAssistantTimeContextEnabled={
+                  selectedAssistantTimeContextEnabled
+                }
+                normalizeReasoningLevel={normalizeReasoningLevel}
+                focusedMessageId={focusedMessageId}
+                setFocusedMessageId={setFocusedMessageId}
+                inputMessageId={inputMessage.id}
+                activeAssistantQuotes={activeAssistantQuotes}
+                chatUserInputRefs={chatUserInputRefs}
+                registerChatUserInputRef={registerChatUserInputRef}
+                handleQuoteAssistantSelection={handleQuoteAssistantSelection}
+                handleDeleteAssistantQuote={handleDeleteAssistantQuote}
+                releaseHighlightIds={releaseHighlightIds}
+                persistActiveBranchSelection={persistActiveBranchSelection}
+                updateHistoricalUserMessage={updateHistoricalUserMessage}
+                finalizeHistoricalUserMessageEdit={
+                  finalizeHistoricalUserMessageEdit
+                }
+                dismissHistoricalUserMessage={dismissHistoricalUserMessage}
+                handleAssistantMessageEditSave={handleAssistantMessageEditSave}
+                handleAssistantMessageEditCancel={
+                  handleAssistantMessageEditCancel
+                }
+                handleAssistantMessageGroupDelete={
+                  handleAssistantMessageGroupDelete
+                }
+                handleHistoricalUserMessageDelete={
+                  handleHistoricalUserMessageDelete
+                }
+                handleAssistantMessageGroupBranch={
+                  handleAssistantMessageGroupBranch
+                }
+                handleChatModeChange={handleChatModeChange}
+                handleUserMessageSubmit={handleUserMessageSubmit}
+                handleRecoverPendingToolCall={handleRecoverPendingToolCall}
+                handleRecoverAnswerUserQuestion={
+                  handleRecoverAnswerUserQuestion
+                }
+                handleAssistantMessageGroupRetry={
+                  handleAssistantMessageGroupRetry
+                }
+                handleAssistantErrorContinue={handleAssistantErrorContinue}
+                handleApply={handleApply}
+                handleUndoEditSummary={handleUndoEditSummary}
+                handleOpenEditSummaryFile={handleOpenEditSummaryFile}
+                handleToolMessageUpdate={handleToolMessageUpdate}
+                handleToolCallResponseUpdate={handleToolCallResponseUpdate}
+                handleContinueResponse={handleContinueResponse}
+              />
+            </SubagentDetailRequestContext.Provider>
+          )}
+          {projectHomeBody && isWideProjectHome ? (
+            <div className="yolo-project-home-below">{projectHomeBody}</div>
+          ) : null}
+        </div>
       </div>
     </AssistantRenderStreamProvider>
   )

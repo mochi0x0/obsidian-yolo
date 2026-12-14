@@ -10,6 +10,7 @@ import {
   ASSISTANT_CONTINUATION_PROMPT,
   NativeAgentRuntime,
 } from './native-runtime'
+import { CHAT_RUN } from './run-kind'
 import { shouldProceedToToolPhase } from './tool-phase'
 import type { AgentRuntimeLoopConfig, AgentRuntimeRunInput } from './types'
 
@@ -200,6 +201,7 @@ describe('NativeAgentRuntime assistant continuation', () => {
       conversationId: 'conversation-1',
       sourceUserMessageId: 'user-1',
       continueAssistantMessageId: interruptedAssistant.id,
+      runKind: CHAT_RUN,
       requestContextBuilder: { generateRequestMessages },
       mcpManager: {
         listAvailableTools: async () => [],
@@ -240,5 +242,62 @@ describe('NativeAgentRuntime assistant continuation', () => {
         metadata: expect.objectContaining({ generationState: 'completed' }),
       }),
     ])
+  })
+})
+
+describe('NativeAgentRuntime request context', () => {
+  beforeEach(() => {
+    mockedExecuteSingleTurn.mockReset()
+  })
+
+  it("assembles each request with the run's own project, not one read later", async () => {
+    const project = {
+      id: 'project-p',
+      name: 'P',
+      workspaceScope: { enabled: true, include: ['P'], exclude: [] },
+    }
+    const generateRequestMessages = jest
+      .fn()
+      .mockResolvedValue([{ role: 'user', content: 'question' }])
+    mockedExecuteSingleTurn.mockResolvedValue({
+      content: 'answer',
+      reasoning: undefined,
+      annotations: undefined,
+      usage: undefined,
+      providerMetadata: undefined,
+      toolCalls: [],
+    })
+
+    await new NativeAgentRuntime({ maxAutoIterations: 1 }).run({
+      providerClient: {
+        resolveResponseExecutionMode: () => 'incremental-streaming',
+      },
+      model: { id: 'model-1', model: 'model-1', providerId: 'provider-1' },
+      messages: [
+        {
+          role: 'user',
+          id: 'user-1',
+          content: null,
+          promptContent: 'question',
+          mentionables: [],
+        },
+      ],
+      conversationId: 'conversation-1',
+      sourceUserMessageId: 'user-1',
+      runKind: CHAT_RUN,
+      project,
+      requestContextBuilder: { generateRequestMessages },
+      mcpManager: {
+        listAvailableTools: async () => [],
+        getJsSandboxSettings: () => ({}),
+        getSettingsSnapshot: () => ({
+          mcp: { servers: [], discoveredCatalogs: {} },
+        }),
+      },
+    } as unknown as AgentRuntimeRunInput)
+
+    expect(generateRequestMessages).toHaveBeenCalledWith(
+      expect.objectContaining({ project }),
+    )
   })
 })

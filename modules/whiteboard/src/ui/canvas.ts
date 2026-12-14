@@ -49,18 +49,35 @@ import {
   type NodeColor,
   type NodeId,
   type PortalView,
+  type SpreadRect,
   emptyBoard,
   isPlainText,
   parseBoard,
   serializeBoard,
 } from '../domain/fileFormat'
 import {
+  boardShape,
+  collapseGroup,
+  expandGroup,
+  fileShape,
+  isFolded,
+  settleGroups,
+  unfoldGroup,
+} from '../domain/groupFold'
+import {
   arrangeTargets,
   carryGroupMembers,
-  groupRectForNodes,
+  collapsedGroupPlaces,
+  collapsedGroupSize,
+  createGroup,
+  groupMemberCount,
+  groupMemberExtent,
+  groupParents,
   nodesToDragWith,
+  releaseBounds,
+  withCarried,
 } from '../domain/groups'
-import { BoardHistory } from '../domain/history'
+import { BoardHistory, keepPageMemory } from '../domain/history'
 import { mintEdgeId, mintNodeId } from '../domain/ids'
 import {
   fileNodeKind,
@@ -70,6 +87,7 @@ import {
 } from '../domain/naming'
 import { behindPortal, joinNodePath, splitNodePath } from '../domain/nodePath'
 import {
+  boardWithPageMemory,
   boardWithPageWindow,
   boardWithReadingWindow,
   removeEdge,
@@ -78,7 +96,7 @@ import {
   updateEdge,
   updateNode,
 } from '../domain/operations'
-import type { HighlightAnchor } from '../domain/pdfAnnotations'
+import type { PdfAnnotation } from '../domain/pdfAnnotations'
 import {
   type BoardChanges,
   type ComposedPortal,
@@ -104,20 +122,18 @@ import { splitOff } from '../domain/split'
 import {
   SPREAD_METRICS,
   closeSpread,
-  collapseBoard,
   defaultSpreadColumns,
-  expandBoard,
   foldedCardOrigin,
   isSpreadTitle,
   layoutSpreadGrid,
   nodesToDelete,
   openSpread,
+  pdfPageNodeId,
   reflowSpread,
   scaleSpread,
   spreadPages,
-  spreadTitleMaxWidth,
 } from '../domain/spread'
-import { resolveTextAnchor } from '../domain/textAnchor'
+import { resolveTextAnchor, textAnchorAt } from '../domain/textAnchor'
 import { tidyRects } from '../domain/tidy'
 import {
   VirtualizationEngine,
@@ -132,19 +148,28 @@ import type { MinimapPrefs } from '../host/minimapPrefs'
 import { takePendingFit } from '../host/pendingFit'
 import type { PictureStores } from '../host/pictureStore'
 import type { ReaderPanelPrefs } from '../host/readerPanelPrefs'
+import type { RemoteImages } from '../host/remoteImages'
 import { createWhiteboardTranslation } from '../i18n'
+import { imageTargets, isRemoteImage } from '../typeset/images'
 
 import { BoardSources } from './canvas/boardSources'
 import { CameraController } from './canvas/cameraController'
 import { nodeElementScale } from './canvas/cardContent'
 import { CardGeneration } from './canvas/cardGeneration'
-import { CardRenderer, type NodeRuntime } from './canvas/cardRenderer'
+import {
+  CardRenderer,
+  type NodeExit,
+  type NodeRuntime,
+} from './canvas/cardRenderer'
 import { ClipboardController } from './canvas/clipboardController'
 import type { CanvasCore } from './canvas/core'
 import { DropImport } from './canvas/dropImport'
 import { type CardPassagePlacement, EdgeLayer } from './canvas/edgeLayer'
 import { EditingController } from './canvas/editingController'
 import { ExportController } from './canvas/exportController'
+import { FindController, type FindHit } from './canvas/findController'
+import { FindMarks } from './canvas/findMarks'
+import { FramePace } from './canvas/framePace'
 import {
   InteractionController,
   buildInteractionLayer,
@@ -152,7 +177,17 @@ import {
 } from './canvas/interactionController'
 import { KEY_LAYER_RANK, KeymapController } from './canvas/keymapController'
 import { Minimap } from './canvas/minimap'
+import { Motions } from './canvas/motions'
+import {
+  type Title,
+  type TitleMeasure,
+  createTitleMeasure,
+  titleBox,
+  titleOf,
+  titleScale,
+} from './canvas/nodeTitle'
 import { OverviewLayer, type PortalLayer } from './canvas/overviewLayer'
+import type { PageMemory, PageReport } from './canvas/pageBridge'
 import { PassageHandles } from './canvas/passageHandles'
 import { PassagePoints } from './canvas/passagePoints'
 import { PdfIntegration, isPdfNode } from './canvas/pdfIntegration'
@@ -164,13 +199,13 @@ import {
   blockAnchorAt,
   paintPassages,
   passageRange,
+  placeTextLines,
   placeTextPassage,
   rangeContains,
   selectionAnchor,
   textPassageEnds,
 } from './canvas/textPassages'
-import { titleBadgeOf } from './canvas/titleLine'
-import { ToolbarController } from './canvas/toolbarController'
+import { type GroupAction, ToolbarController } from './canvas/toolbarController'
 import { CanvasControls } from './canvasControls'
 import {
   ARRANGE_ANIMATION_EASING,
@@ -179,27 +214,29 @@ import {
   CAMERA_GLIDE_TAU_MS,
   CARD_FOCUSED_CLASS,
   CARD_SELECTED_CLASS,
+  CONTENT_BUILDS_PER_MOVING_FRAME,
   CONTENT_BUILD_START_CAP_PER_FRAME,
   EDGE_HIDDEN_CLASS,
   FIT_CAMERA_PADDING_PX,
-  FRAME_ON_TIME_MS,
+  FOLD_COVER_MAX_MS,
+  FOLD_FRAME_MS,
+  FOLD_TRAVEL_MS,
+  FRAME_ON_TIME_PERIODS,
   GRID_WORLD_STEP_PX,
-  GROUP_LABEL_WORLD_FONT_PX,
+  INTERACTING_TIMEOUT_MS,
   MIN_SCALE_FIT_MARGIN,
   MOUNT_QUOTA_PER_FRAME,
-  NODE_ENTER_WINDOW_MS,
-  OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX,
+  NODE_ENTER_FROM_SCALE,
+  OVERVIEW_PAGES_UP,
   OVERVIEW_RESTORE_SCALE,
   OVERVIEW_SCALE_THRESHOLD,
+  PAGE_MEMORY_WRITE_MS,
   PORTAL_BORDER_WORLD_PX,
   PORTAL_OPEN_MIN_PX,
   PORTAL_PAN_STEP_GAP_MS,
   RECOMPUTE_INTERVAL_MS,
   RESIZE_HANDLE_PX,
   SCALE_BOUNDS,
-  SPREAD_DEAL_MAX_DELAY_MS,
-  SPREAD_DEAL_STAGGER_MS,
-  SPREAD_DEAL_WINDOW_MS,
   SPREAD_SHEET_OF_SELECTED_CLASS,
   SVG_NS,
   UNMOUNT_QUOTA_PER_FRAME,
@@ -207,8 +244,26 @@ import {
   WHEEL_DELTA_PER_ZOOM_DOUBLING,
   WHEEL_ZOOM_MAX_DELTA_PER_EVENT,
 } from './constants'
+import {
+  type FoldMotion,
+  foldedPose,
+  groupFoldMotions,
+  spreadMotions,
+} from './foldMotion'
+import { GpuBoard } from './gpu/gpuBoard'
+import { ImageSizes } from './gpu/imageSizes'
+import { NearImages } from './gpu/nearImages'
+import {
+  canvasGlyphAdvance,
+  placeDrawnLines,
+  placeDrawnPassage,
+} from './gpu/passages'
+import { firstPage, pageOfKey } from './gpu/pdfCards'
+import { checkTypeset, showTypeset } from './gpu/typesetCheck'
 import { type PdfPageLabels, blockStartLine, nextOverviewState } from './lod'
+import type { PageFrame } from './pdf/annotationGeometry'
 import { PdfDrawQueue } from './pdf/drawQueue'
+import { pageMarks, withPageMarks } from './pdf/pageMarks'
 import { passageAnchorFromSelection } from './pdf/passageAnchor'
 import type {
   PassageEnds,
@@ -218,11 +273,10 @@ import type {
 } from './pdf/pdfReader'
 import { PictureAnnotations } from './pdf/pictureAnnotations'
 import { PictureActivity } from './pictures/activity'
-import { CardPictures, cardRef, cardStamp } from './pictures/cardPictures'
 import { cardSignature, isCardPictured } from './pictures/cardSignature'
-import { CardStage } from './pictures/cardStage'
 import { IdleSlices } from './pictures/idle'
 import { ImageFiles, imageRef } from './pictures/imageFiles'
+import { PagePictures, pageStamp } from './pictures/pagePictures'
 import { PdfPages, pageFrame, pdfPageRef } from './pictures/pdfPages'
 import {
   type PictureRef,
@@ -230,16 +284,17 @@ import {
   Pictures,
   type WantedPicture,
 } from './pictures/pictures'
-import { PictureStyles } from './pictures/pictureStyles'
+import {
+  type CardImages,
+  TypesetCards,
+  cardRef,
+  cardStamp,
+  nodeColorFrom,
+} from './pictures/typesetCards'
+import { TypesetStyle } from './pictures/typesetStyle'
 import { applyColorToElement } from './selectionToolbar'
-
-/**
- * Size of a group created around a selection is derived from that selection
- * (domain/groups.ts), so this is only the fallback a group gets when it is
- * created around nothing — which cannot happen today, but keeps the geometry
- * total.
- */
-const MIN_GROUP_SIZE = Object.freeze({ w: 200, h: 160 })
+import { type Pose, poseOf, scaledAboutCentre } from './tween'
+import { TypesetClient, typesetWorkerSource } from './typesetting/typesetClient'
 
 /** How long an edit asked for in the overview tier waits for its card to come
  * back into the DOM before it is dropped — a glide in plus the mount queue,
@@ -268,9 +323,56 @@ const UNREACHABLE_RECT: WorldRect = Object.freeze({
  * copy of it on screen. */
 const NO_PINS: ReadonlySet<NodeId> = new Set()
 
+/** A file card showing a vault HTML document: a page. */
+function isPageNode(node: BoardNode): boolean {
+  return node.type === 'file' && fileNodeKind(node.file) === 'html'
+}
+
 const ROOT_CLASS = 'yolo-whiteboard-root'
 /** On every sheet of the spread whose title is under the pointer. */
 const SPREAD_SIBLING_CLASS = 'yolo-whiteboard-spread-sibling'
+/** On the copy of a sheet held over the card it went back into
+ * (`holdFoldedCard`). */
+const FOLD_COVER_CLASS = 'yolo-whiteboard-spread-fold-cover'
+
+/** One node's part in a fold, and the node it is of. */
+/** A thing a collapsed group shows in its box, where the box on the board
+ * puts it (`foldedShown`), and which box. */
+type FoldedShown = Readonly<{ node: BoardNode; pose: Pose; box: NodeId }>
+
+type FoldMove = Readonly<{ node: BoardNode; motion: FoldMotion }>
+
+/** A group's frame going from `from` to `to` alongside a fold. */
+type FrameMove = Readonly<{ id: NodeId; from: SpreadRect; to: SpreadRect }>
+
+/**
+ * A copy of a sheet's element as it stands at `transform` — its pictures
+ * copied in, since a cloned canvas is blank — that is no card: nothing finds
+ * it by id, points at it or lights it up with its spread.
+ */
+function foldCoverOf(el: HTMLElement, transform: string): HTMLElement {
+  const cover = el.cloneNode(true) as HTMLElement
+  const sources = el.querySelectorAll('canvas')
+  cover.querySelectorAll('canvas').forEach((copy, index) => {
+    const source = sources[index]
+    if (!source || source.width === 0 || source.height === 0) return
+    copy.width = source.width
+    copy.height = source.height
+    copy.getContext('2d')?.drawImage(source, 0, 0)
+  })
+  cover.removeAttribute('data-node-id')
+  cover.querySelectorAll('[data-node-id]').forEach((inner) => {
+    inner.removeAttribute('data-node-id')
+  })
+  cover.classList.remove(
+    CARD_SELECTED_CLASS,
+    SPREAD_SIBLING_CLASS,
+    SPREAD_SHEET_OF_SELECTED_CLASS,
+  )
+  cover.classList.add(FOLD_COVER_CLASS)
+  cover.style.transform = transform
+  return cover
+}
 /** Height over width of the widest page a folded PDF card is expected to
  * show: a landscape A4's. It decides how many of its pages get thumbnails. */
 const FOLDED_PAGE_MIN_ASPECT = 0.7
@@ -325,6 +427,19 @@ export class WhiteboardCanvas {
   private unrecorded: BoardChanges | null = null
   /** Nodes made by unrecorded changes, which no step has ever had. */
   private readonly unrecordedCreations = new Set<NodeId>()
+  /**
+   * What HTML cards' pages have reported of themselves (./canvas/
+   * pageBridge.ts) that their nodes do not have yet: written together, at
+   * most once every PAGE_MEMORY_WRITE_MS (`writePageMemories`), because a
+   * scroll or a slider reports on every frame and each write is a save of
+   * the board. `getViewData` folds in what is still waiting.
+   */
+  private readonly unwrittenPages = new Map<NodeId, PageMemory>()
+  private pageWriteTimer: number | null = null
+  /** The HTML cards on the board, and those of them whose pages are kept up
+   * in the overview tier (`keepPagesUp`). */
+  private pageNodes: readonly BoardNode[] = []
+  private overviewPages: ReadonlySet<NodeId> = NO_PINS
   /** The portals on the board, whether open or not. */
   private portalNodes: FileNode[] = []
   /** Every node a visibility pass may mount: a node behind a portal only
@@ -376,6 +491,9 @@ export class WhiteboardCanvas {
    * separately — see `recomputeVisibility`.
    */
   private groupNodes: readonly BoardNode[] = []
+  /** The group each node is directly in (domain/groups.ts's
+   * `groupParents`). */
+  private parentGroups: ReadonlyMap<NodeId, NodeId> = new Map()
   /** Card DOM/content lifecycle — mount/unmount, the hidden pool, per-card
    * rendering. Owns `NodeRuntime`; constructed once in `ensureDom` (see
    * ./canvas/cardRenderer.ts's own doc comment for the split's rationale). */
@@ -394,26 +512,48 @@ export class WhiteboardCanvas {
    * next one would answer the same (`frame`). */
   private visibilityInputs: readonly unknown[] = []
   /**
-   * Nodes the user has just added to the board (created, pasted, dropped,
-   * restored by an undo), with when they were added — what `drainQueues`
-   * plays the arrival for as each one mounts. A node that mounts outside the
-   * window (NODE_ENTER_WINDOW_MS) was added off screen and is not new to
-   * anyone looking at it, so it mounts like any other.
+   * Where every node in motion is shown (./canvas/motions.ts): what every
+   * hand that draws the board asks, so a node moves the same whichever
+   * draws it.
    */
-  private readonly entering = new Map<NodeId, number>()
+  /** What the collapsed groups on the board show in their boxes, where
+   * (`foldedShown`); kept with the board's index. */
+  private folded: readonly FoldedShown[] = []
+  private readonly motions = new Motions({
+    window: () => this.context.getWindow(),
+    rectOf: (id) => this.nodesById.get(id) ?? null,
+    liveRectOf: (id) => this.interaction.liveNodeRects?.get(id) ?? null,
+    elementOf: (id) =>
+      this.shownByElement(id)
+        ? (this.cardRenderer.getRuntime(id)?.el ?? null)
+        : null,
+    scaleOf: (id) => this.scaleOf(id),
+  })
   /** A card asked to be edited from the overview tier, waiting for the camera
    * to bring it back into the DOM (`zoomInToEdit`), and when to give up. */
   private pendingEdit: Readonly<{ id: NodeId; until: number }> | null = null
   /** The spread whose title the pointer is on (`syncSpreadHover`). */
   private hoveredSpreadId: NodeId | null = null
-  /** The spread being dealt out of its card's corner — see `playSpreadDeal`. */
-  private spreadDeal: Readonly<{
-    parent: NodeId
-    origin: Readonly<{ x: number; y: number }>
-    startedAt: number
-  }> | null = null
-  /** Spreads whose sheets are being gathered back before they close. */
-  private readonly spreadsFolding = new Set<NodeId>()
+  /** Spreads and groups whose things are being gathered into their fold
+   * before it closes (`gather`), each with what calling it off does
+   * (`callOffFold`). */
+  private readonly folding = new Map<NodeId, () => void>()
+  /** Spreads folding into their card or being dealt out of it, from when
+   * the sheets set off to when they have all landed — the spread's frame
+   * fades away meanwhile (./canvas/spreadFrame.ts). By the fold that set it
+   * (`beginSpreadFold`). */
+  private readonly spreadsInFold = new Map<NodeId, object>()
+  /** A sheet's sharp picture of its page, copied from the card it is being
+   * dealt out of, for its reader to show until it has drawn its own — so the
+   * page the card was showing does not go soft as it becomes a sheet. */
+  private readonly spreadHandoffPictures = new Map<NodeId, HTMLCanvasElement>()
+  /** A copy of the sheet that just became a folded card, laid over the card
+   * until its reader has drawn (`holdFoldedCard`) — so the page does not go
+   * blank, then soft, as the card mounts and opens its file. */
+  private readonly foldCovers = new Map<
+    NodeId,
+    Readonly<{ cover: HTMLElement; timer: number }>
+  >()
 
   /** Undo/redo over board content. Seeded on load, pushed by
    * `applyBoardChange`, and never touched by camera movement (see
@@ -497,6 +637,22 @@ export class WhiteboardCanvas {
   private emptyHintEl: HTMLElement | null = null
   /** The top-right zoom and history column (./canvasControls.ts). */
   private canvasControls: CanvasControls | null = null
+  /** The board's find (./canvas/findController.ts), what it found and the
+   * hit stepped to, and their marks on the cards. */
+  private find: FindController | null = null
+  private findMarks: FindMarks | null = null
+  /** Annotated PDF pages' pictures with their annotations painted in, for
+   * the GPU scene, by the picture they are painted on. */
+  private readonly markedPages = new WeakMap<
+    ImageBitmap,
+    Readonly<{
+      annotations: readonly PdfAnnotation[]
+      colors: Readonly<Record<string, string>>
+      picture: ImageBitmap
+    }>
+  >()
+  /** Where a drawn card's glyphs are, for placing a passage among them. */
+  private readonly glyphAdvance = canvasGlyphAdvance()
   /** The whole board in the viewport's corner (./canvas/minimap.ts). */
   private minimap: Minimap | null = null
   /** Keeps this board's minimap switch in step with a change made from
@@ -521,9 +677,9 @@ export class WhiteboardCanvas {
    * themselves (./canvas/interactionController.ts). Built in `ensureDom`. */
   private interaction!: InteractionController
 
-  // Edges: a single SVG overlay drawn into the world layer, redrawn
-  // wholesale on structural change (rebuildEdgesSvg) and per-path on card
-  // position change (redrawEdgesForNodes) — see ./canvas/edgeLayer.ts, which
+  // Edges: a single SVG overlay drawn into the world layer, brought in step
+  // with the board's edges after a change to them (syncEdgesSvg) and redrawn
+  // per path on card position change (redrawEdgesForNodes) — see ./canvas/edgeLayer.ts, which
   // owns the SVG's child elements and the incidence index, and its own doc
   // comment for the mount-independent, DOM-measurement-free approach.
   /** Constructed once in `ensureDom`, once the edges `<svg>` exists. */
@@ -570,6 +726,10 @@ export class WhiteboardCanvas {
    * `updateOverviewState`. Updated at recomputeVisibility's ~70ms throttle,
    * behind a hysteresis band. */
   private overview = false
+  /** The camera scale titles were last sized for. */
+  private titlesScaledAt = 0
+  /** How wide titles lay out (`titleMeasure`), once the font is known. */
+  private titleMeasureOf: TitleMeasure | null = null
   /**
    * The tier has been left and the cards it unmounted are not all back yet, so
    * the canvas is still drawing them and the edge DOM is still out of the
@@ -632,18 +792,42 @@ export class WhiteboardCanvas {
   private readonly contentSyncQueue = new Set<NodeId>()
 
   /**
-   * Whether card content may be built right now: either nothing is moving, or
-   * the last frame arrived on time (FRAME_ON_TIME_MS). Re-derived once per
-   * frame; read wherever a build is about to start, including the builds that
-   * only reach that point after reading a file, a frame or more later.
+   * How many cards may still have their content built this frame
+   * (`takeContentBuild`): any number while nothing moves; while the camera
+   * does, CONTENT_BUILDS_PER_MOVING_FRAME after a frame that arrived on time
+   * (FRAME_ON_TIME_PERIODS) and none after one that did not. Re-derived once
+   * per frame; taken wherever a build is about to start, including the
+   * builds that only reach that point after reading a file, a frame or more
+   * later.
    */
-  private canBuildContent = true
+  private contentBuildsLeft = Infinity
   private lastFrameAt: number | null = null
+  private readonly framePace = new FramePace(FRAME_ON_TIME_PERIODS)
+  /** The zoom the last frame drew, and when the zoom last changed: while it
+   * is changing no card content is built (`frame`). */
+  private lastFrameScale = 0
+  private zoomChangedAt = -Infinity
 
   /** Whether the camera is moving (see CameraController.markInteracting).
    * While it is, building is paced by whether frames are keeping up; at rest
    * it runs at full rate. */
   private interacting = false
+
+  /**
+   * Whether the board is moving: the camera or a gesture (`interacting`),
+   * or things on it on their way somewhere (./canvas/motions.ts's
+   * `playing`) — a group folding or opening, a PDF dealt out, an
+   * arrangement. What waits for a still board
+   * (PDF pages drawn, pictures made, card content built) is main-thread
+   * work in slices of up to 15ms, and landing in the frames a motion is
+   * shown in, it stuttered the slow end of every fold: measured 2026-11-15,
+   * a group opening ran into frames of 33–75ms just as its cards settled,
+   * the PDF it held opening and drawing its pages. A motion lasts a few
+   * hundred milliseconds; the work waits that long.
+   */
+  private get moving(): boolean {
+    return this.interacting || this.motions.playing
+  }
   /**
    * Every PDF page this board draws waits its turn here (./pdf/drawQueue.ts):
    * two at a time at rest. While the camera moves, each draw puts a slice of
@@ -654,22 +838,29 @@ export class WhiteboardCanvas {
    * let go.
    */
   private readonly pdfDraws = new PdfDrawQueue((urgent) =>
-    this.spreadFrame?.dragging ? 0 : !this.interacting ? 2 : urgent ? 1 : 0,
+    this.spreadFrame?.dragging ? 0 : !this.moving ? 2 : urgent ? 1 : 0,
   )
   /** Small pictures of what the board shows — every open spread's pages —
    * made while the board is still (./pictures/pictures.ts). */
   private pictures: Pictures | null = null
   /** The idle time pictures are made in (./pictures/idle.ts). */
   private pictureSlices: IdleSlices | null = null
-  /** The stylesheet card pictures are shown with, and the style
-   * environment they are of (./pictures/pictureStyles.ts). */
-  private pictureStyles: PictureStyles | null = null
+  /** How a card looks, as the typesetter that draws card pictures reads
+   * it (./pictures/typesetStyle.ts). */
+  private typesetStyle: TypesetStyle | null = null
+  /** The board's typesetting worker, for cards' pictures and the GPU
+   * scene (./typesetting/typesetClient.ts). */
+  private typesetClient: TypesetClient | null = null
+  /** The GPU scene (./gpu/gpuBoard.ts). */
+  private gpuBoard: GpuBoard | null = null
+  /** The own sizes of the images cards embed (./gpu/imageSizes.ts). */
+  private imageSizes: ImageSizes | null = null
+  private unsubscribeRemoteImages: (() => void) | null = null
+  /** The images GPU cards show near to, decoded at that size. */
+  private nearImages: NearImages | null = null
   /** The board's line in the host's activity list while it makes pictures
    * (./pictures/activity.ts). */
   private pictureActivity: PictureActivity | null = null
-  /** Where cards that are not mounted are built to have their pictures
-   * taken (./pictures/cardStage.ts). */
-  private cardStage: CardStage | null = null
   /** The annotations of the PDFs whose pages have pictures, which the
    * overview draws over them (./pdf/pictureAnnotations.ts). */
   private pictureAnnotations: PictureAnnotations | null = null
@@ -692,6 +883,7 @@ export class WhiteboardCanvas {
     private readonly minimapPrefs: MinimapPrefs,
     private readonly boardCameras: BoardCameras,
     documents: BoardDocuments,
+    private readonly remoteImages: RemoteImages,
   ) {
     this.sources = new BoardSources({
       documents,
@@ -706,6 +898,7 @@ export class WhiteboardCanvas {
     this.core = {
       context: this.context,
       host: this.host,
+      motions: this.motions,
       getBoard: () => this.board,
       getNode: (id) => this.nodesById.get(id),
       getEdge: (id) => this.boardEdgesById.get(id),
@@ -717,9 +910,11 @@ export class WhiteboardCanvas {
       isOverview: () => this.overview,
       portalTierOf: (id) => this.portalTierOf(id),
       drawnCardAt: (point) => {
-        if (this.drawnPortals.size === 0) return null
+        if (this.drawnPortals.size === 0 && !this.gpuBoard) return null
         const id = this.cardAtPoint(point, false)
-        return id !== null && this.portalTierOf(id) === 'drawn' ? id : null
+        if (id === null) return null
+        const node = this.nodesById.get(id)
+        return node && this.isDrawn(node) ? id : null
       },
       applyBoardChange: (next, historyKey) =>
         this.applyBoardChange(next, historyKey),
@@ -734,6 +929,7 @@ export class WhiteboardCanvas {
       worldViewportRect: (buffer) => this.worldViewportRect(buffer),
       worldPointFromEvent: (e) => this.worldPointFromEvent(e),
       getRuntime: (id) => this.cardRenderer.getRuntime(id),
+      scaleOf: (id) => this.scaleOf(id),
       recomputeVisibility: () => this.recomputeVisibility(),
       drainQueues: () => this.drainQueues(),
       getSourcePath: () => this.sourcePathForBoard(),
@@ -767,6 +963,7 @@ export class WhiteboardCanvas {
   ): void {
     const composition = this.sources.composition
     if (composition.portals.size === 0) {
+      this.flyIntoBoxes(next, ids)
       this.applyBoardChange(next, historyKey)
       return
     }
@@ -798,9 +995,85 @@ export class WhiteboardCanvas {
     // and the new ones are not arriving.
     for (const [from, name] of renamed) {
       this.purgeNodeRuntime(from)
-      this.entering.delete(name)
+      this.motions.stop([name])
     }
     this.setSelection([...this.selectedIds].map((id) => renamed.get(id) ?? id))
+  }
+
+  /**
+   * Cards a drop puts away into a collapsed group (dragGestures.ts's
+   * `withDropMembership`), shown going into the box: each — with what it
+   * carries — shrinking from where it was let go to its cell, where the box
+   * draws its picture of it once it gets there. They leave the
+   * board with the drop: each goes as an element being let go of
+   * (cardRenderer.ts's `playExit`), or, drawn, as a node departing
+   * (./canvas/motions.ts's `depart`).
+   */
+  private flyIntoBoxes(next: Board, ids: readonly NodeId[]): void {
+    if (this.prefersReducedMotion()) return
+    const settled = this.fitFrames(next)
+    const staying = new Set(settled.nodes.map((node) => node.id))
+    const gone = new Set(
+      ids.filter((id) => this.nodesById.has(id) && !staying.has(id)),
+    )
+    if (gone.size === 0) return
+    const live = this.interaction.liveNodeRects
+    for (const box of settled.nodes) {
+      if (!isFolded(box)) continue
+      const stash = box.stash.nodes
+      const byId = new Map(stash.map((node) => [node.id, node]))
+      const members = box.members.flatMap((id) => {
+        const node = byId.get(id)
+        return node ? [node] : []
+      })
+      if (!members.some((member) => gone.has(member.id))) continue
+      const places = collapsedGroupPlaces(
+        box,
+        members.map((member) => ({
+          id: member.id,
+          extent: groupMemberExtent(member, stash),
+        })),
+        this.scaleOf(box.id),
+      )
+      const moves = groupFoldMotions(places, (id) => {
+        const member = byId.get(id)
+        return member ? withCarried(member, stash) : []
+      })
+      for (const { node, motion } of moves) {
+        const was = this.nodesById.get(node.id)
+        const held = live?.get(node.id) ?? was
+        if (!gone.has(node.id) || !was || !held) continue
+        const into = foldedPose(node, motion)
+        const el = this.shownByElement(node.id)
+          ? this.cardRenderer.getRuntime(node.id)?.el
+          : null
+        // Its cell stays empty until it arrives (`folded`); the canvas
+        // draws it on the way, under its element if it has one — from where
+        // it is shown, picked up as it still is.
+        this.motions.depart(
+          was,
+          this.motions.pose(node.id) ?? poseOf(held),
+          into,
+        )
+        if (!el) {
+          // Parked under the drawing while it was dragged: it goes now.
+          this.purgeNodeRuntime(node.id)
+          continue
+        }
+        // From where it stands on screen — its drag's `translate` and all —
+        // to its cell.
+        const unit = nodeElementScale(el)
+        const transform = `translate(${(into.x - held.x) / unit}px, ${(into.y - held.y) / unit}px) scale(${into.w / held.w})`
+        this.purgeNodeRuntime(node.id, {
+          exit: {
+            keyframes: [
+              { transformOrigin: '0 0', transform: 'none' },
+              { transformOrigin: '0 0', transform },
+            ],
+          },
+        })
+      }
+    }
   }
 
   private cardAtPoint(point: ScreenPoint, portals: boolean): NodeId | null {
@@ -835,6 +1108,13 @@ export class WhiteboardCanvas {
    * parsed board; the `clear` flag itself carries no distinct meaning yet.
    */
   setViewData(data: string, _clear: boolean): void {
+    // Read back empty after this view has read it with content: caught
+    // mid-write by something outside that empties a file before writing it
+    // (`cp`, `git checkout`). Taken as the empty board it parses to, the next
+    // save would write that over the file — measured, a 3000-card board was
+    // lost this way. The board stays as it is until the file is read with
+    // content again; a file new and empty still opens as an empty board.
+    if (!data.trim() && this.lastRawData.trim()) return
     this.ensureDom()
     this.lastRawData = data
     // Before `teardownAllCards`, whose own commit path would land the edit on
@@ -865,21 +1145,12 @@ export class WhiteboardCanvas {
     this.selfHealMissingFileNodes()
     this.unrecorded = null
     this.unrecordedCreations.clear()
-    // The pictures kept of cards this board no longer has go.
-    const boardPath = this.sourcePathForBoard()
-    if (boardPath !== '') {
-      this.pictureStores.card.keep(
-        boardPath,
-        0,
-        new Set(this.cardNodes.filter(isCardPictured).map((node) => node.id)),
-      )
-    }
     // Baseline for undo, taken after self-heal so the repaired board is the
     // oldest state anyone can get back to. Reset rather than extended: this
     // is a different file, or the same file rewritten from outside, and
     // pushing the previous content over it is how an undo destroys data.
     this.history.reset()
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
     this.cameraController.loadCamera(this.board.camera)
     this.openWhereLastLooked()
     // Cards were all torn down above: whatever the layer was parked on is
@@ -1218,6 +1489,34 @@ export class WhiteboardCanvas {
   }
 
   /**
+   * The wheel over the card being read, which the GPU scene draws and so has
+   * no DOM to be the event's target: found by where the cursor is, under any
+   * card that has DOM over it. False when it is not over it, or all of it
+   * shows.
+   */
+  private scrollReadCardBy(
+    target: EventTarget | null,
+    deltaY: number,
+    cursor: ScreenPoint,
+  ): boolean {
+    const id = this.focusedNodeId
+    const node = id === null ? undefined : this.nodesById.get(id)
+    if (id === null || !node || !this.gpuBoard) return false
+    const over = nodeIdFromEventTarget(target)
+    if (over !== null && over !== id) return false
+    const point = screenToWorld(this.cameraController.view, cursor)
+    if (
+      point.x < node.x ||
+      point.y < node.y ||
+      point.x > node.x + node.w ||
+      point.y > node.y + node.h
+    ) {
+      return false
+    }
+    return this.gpuBoard.scrollBy(id, deltaY)
+  }
+
+  /**
    * Ctrl+wheel, or a trackpad pinch, over the selected portal's frame zooms
    * what it shows about the cursor, as the same gesture zooms the board
    * anywhere else — within the board's bounds, as seen on screen. A run of
@@ -1502,15 +1801,21 @@ export class WhiteboardCanvas {
       board = { ...board, camera }
     }
     if (this.focusedNodeId !== null) {
-      const line = this.cardRenderer.getContentScrollLine(this.focusedNodeId)
-      if (line !== null) {
-        board = this.boardWithSnappedWindow(board, this.focusedNodeId, line)
+      const read = this.readingWindowOf(this.focusedNodeId)
+      if (read !== null) {
+        board = boardWithReadingWindow(
+          board,
+          this.focusedNodeId,
+          read.line,
+          read.offset,
+        )
       }
       const page = this.cardRenderer.getPdfPosition(this.focusedNodeId)
       if (page !== null) {
         board = boardWithPageWindow(board, this.focusedNodeId, page)
       }
     }
+    board = this.withUnwrittenPages(board)
     board = this.editing.foldLiveEdit(board)
     // A generation in flight holds its text in the DOM and nowhere else until
     // it settles — the same race the live editor above is folded in for.
@@ -1528,11 +1833,26 @@ export class WhiteboardCanvas {
   clear(): void {
     // The panel reads a card of the board that is leaving.
     this.pdf.closeReaderPanel()
+    this.dropUnwrittenPages()
     this.teardownAllCards()
     this.board = emptyBoard()
     this.syncBoardIndex()
     this.parseFailed = false
     this.lastRawData = ''
+  }
+
+  /**
+   * The view was made the one being worked in (opened, or its tab gone back
+   * to): the viewport takes the focus, as a press on the board gives it, so
+   * the board's keys and Mod+V's `paste` (./canvas/clipboardController.ts)
+   * reach it straight away. Focus already inside the board is left where it
+   * is.
+   */
+  focus(): void {
+    const viewport = this.viewportEl as HTMLElement | undefined
+    if (!viewport?.isConnected) return
+    if (viewport.contains(viewport.ownerDocument.activeElement)) return
+    viewport.focus({ preventScroll: true })
   }
 
   onResize(): void {
@@ -1557,6 +1877,7 @@ export class WhiteboardCanvas {
   dispose(): void {
     this.editing.forceCommitActiveEdit()
     this.sources.dispose()
+    this.dropUnwrittenPages()
     const win = this.context.getWindow()
     if (this.rafId !== null) {
       win.cancelAnimationFrame(this.rafId)
@@ -1582,6 +1903,10 @@ export class WhiteboardCanvas {
     this.editing.endRename(true)
     this.dropImport.destroy()
     this.canvasControls?.destroy()
+    this.find?.destroy()
+    this.find = null
+    this.findMarks?.destroy()
+    this.findMarks = null
     this.canvasControls = null
     this.minimap?.destroy()
     this.minimap = null
@@ -1590,8 +1915,18 @@ export class WhiteboardCanvas {
     this.toolbarController.destroy()
     this.overviewLayer?.destroy()
     this.overviewLayer = null
+    this.unsubscribeRemoteImages?.()
+    this.unsubscribeRemoteImages = null
+    this.gpuBoard?.destroy()
+    this.gpuBoard = null
+    this.nearImages?.destroy()
+    this.nearImages = null
     this.spreadFrame?.destroy()
     this.spreadFrame = null
+    this.spreadHandoffPictures.clear()
+    this.spreadsInFold.clear()
+    for (const id of [...this.foldCovers.keys()])
+      this.releaseFoldedCard(id, true)
     this.passagePoints?.destroy()
     this.passagePoints = null
     this.passageHandles?.destroy()
@@ -1600,12 +1935,12 @@ export class WhiteboardCanvas {
     this.pictures = null
     this.pictureSlices?.destroy()
     this.pictureSlices = null
-    this.pictureStyles?.destroy()
-    this.pictureStyles = null
+    this.typesetStyle?.destroy()
+    this.typesetStyle = null
+    this.typesetClient?.destroy()
+    this.typesetClient = null
     this.pictureActivity?.destroy()
     this.pictureActivity = null
-    this.cardStage?.destroy()
-    this.cardStage = null
     this.pictureAnnotations?.destroy()
     this.pictureAnnotations = null
     this.viewportObserver?.disconnect()
@@ -1757,6 +2092,7 @@ export class WhiteboardCanvas {
       getSelectedIds: () => this.selectedIds,
       getLiveRects: () => this.interaction.liveNodeRects,
       canEdit: () => this.canEdit,
+      isFolding: (id) => this.spreadsInFold.has(id),
       worldPointFromEvent: (e) => this.worldPointFromEvent(e),
       reflow: (id, columns, key) => this.reflowSpreadTo(id, columns, key),
       resize: (id, pageWidth, key) => this.resizeSpreadTo(id, pageWidth, key),
@@ -1769,23 +2105,35 @@ export class WhiteboardCanvas {
      * the camera, a spread's frame or a card — and shown, in a window that
      * is — a window in the background makes one many times slower. */
     const pictureReady = () =>
-      !this.interacting &&
+      !this.moving &&
       !spreadFrame.dragging &&
       this.interaction.liveNodeRects === null &&
       doc.visibilityState === 'visible' &&
       this.getViewportSize().width > 0
     const pictureSlices = new IdleSlices(pictureWin, pictureReady)
     this.pictureSlices = pictureSlices
-    this.pictureStyles?.destroy()
-    const pictureStyles = new PictureStyles({
-      doc,
+    this.typesetStyle?.destroy()
+    const typesetStyle = new TypesetStyle({
+      host: this.host,
+      root,
       boardStyle: styleEl,
-      varsFrom: world,
       slices: pictureSlices,
-      onChange: () => this.pictures?.invalidate(),
+      sourcePath: () => this.sourcePathForBoard(),
+      onChange: () => {
+        // Every card picture's stamp names the look: what is wanted changed.
+        this.pictures?.retain()
+        this.pictures?.invalidate()
+      },
       reportError: (stage, error) => this.reportError(stage, error),
     })
-    this.pictureStyles = pictureStyles
+    this.typesetStyle = typesetStyle
+    this.typesetClient?.destroy()
+    const typesetClient = new TypesetClient({
+      doc,
+      start: () => this.host.workers.create(typesetWorkerSource()),
+      reportError: (stage, error) => this.reportError(stage, error),
+    })
+    this.typesetClient = typesetClient
     this.pictureActivity?.destroy()
     const pictureActivity = new PictureActivity({
       win: pictureWin,
@@ -1798,13 +2146,6 @@ export class WhiteboardCanvas {
       reportError: (stage, error) => this.reportError(stage, error),
     })
     this.pictureActivity = pictureActivity
-    this.cardStage?.destroy()
-    const cardStage = new CardStage({
-      host: this.host,
-      root,
-      boardPath: () => this.sourcePathForBoard(),
-    })
-    this.cardStage = cardStage
     this.pictures = new Pictures({
       doc,
       sources: [
@@ -1817,18 +2158,18 @@ export class WhiteboardCanvas {
           onStale: (path) => this.pictures?.fileChanged(path),
         }),
         new ImageFiles({
-          vault: this.host.vault,
+          read: (path) => this.readImage(path),
           store: this.pictureStores.image,
           doc,
           slices: pictureSlices,
-          mtime: (path) => this.fileMtime(path),
+          mtime: (path) => this.imageVersion(path),
           ready: pictureReady,
         }),
-        new CardPictures({
-          store: this.pictureStores.card,
+        new PagePictures(this.pictureStores.page),
+        new TypesetCards({
           doc,
-          slices: pictureSlices,
-          styles: pictureStyles,
+          typesetter: typesetClient,
+          style: typesetStyle,
           // After the cards on screen: none is waiting to be mounted or
           // built.
           ready: () =>
@@ -1836,25 +2177,28 @@ export class WhiteboardCanvas {
             this.engine.pendingMountCount === 0 &&
             this.contentSyncQueue.size === 0,
           // As its file has it: a picture is of the card, kept for its own
-          // board too, and taken at its own size.
+          // board too, and made at its own size.
           getNode: (id) => {
             const node = this.nodesById.get(id)
             return node && fileNodeOf(node)
           },
           idOf: (want) => this.pictureNodeId(want.group, want.key),
-          mounted: (id) => this.cardRenderer.pictureSource(id),
-          pending: (id) => this.cardRenderer.contentPending(id),
-          stage: cardStage,
-          rootClass: ROOT_CLASS,
-          worldClass: WORLD_CLASS,
-          reportError: (stage, error) => this.reportError(stage, error),
+          readNote: async (path) => {
+            try {
+              return await this.host.vault.readText(path)
+            } catch {
+              return null
+            }
+          },
+          colorOf: nodeColorFrom(root),
+          imagesOf: (markdown, widthPx) => this.cardImages(markdown, widthPx),
         }),
       ],
       wanted: () => this.wantedPictures(),
       resolution: () =>
         this.cameraController.view.scale *
         (this.context.getWindow().devicePixelRatio || 1),
-      idle: () => !this.interacting && !spreadFrame.dragging,
+      idle: () => !this.moving && !spreadFrame.dragging,
       onChange: (source, group, key) =>
         this.onPictureChange(source, group, key),
       onBusy: (busy) => pictureActivity.setBusy(busy),
@@ -1873,26 +2217,132 @@ export class WhiteboardCanvas {
     this.overviewLayer = new OverviewLayer(this.context, root, viewport, {
       getView: this.core.getView,
       getCardNodes: () => this.ownCardNodes,
-      spreadTitleMaxWidth: (id) => this.spreadTitleMaxWidthOf(id),
-      titleBadge: (node) => titleBadgeOf(node, this.core.t),
+      titleOf: (node) => this.titleOf(node),
+      titleScale: (id) => this.titleScaleOf(id),
+      titleMeasure: () => this.titleMeasure(),
       getGroupNodes: () => this.groupNodes,
+      portalClipOf: (id) =>
+        portalOf(id, this.sources.composition.portals)?.clip ?? null,
+      litGroup: () => this.interaction.litGroup,
       getEdges: () => this.ownEdges,
       getPortalLayers: () => this.livePortalLayers(),
       getNode: this.core.getNode,
       isSelected: (id) => this.selectedIds.has(id),
       isEdgeSelected: (id) => this.selectedEdgeIds.has(id),
       getRenamingEdgeId: () => this.editing.renamingEdgeId,
-      isMounted: (id) => this.engine.mounted.has(id),
+      isMounted: (id) => this.shownByDom(id),
+      isKeptUp: (id) => this.overviewPages.has(id) && this.shownByDom(id),
       getLiveRects: () => this.interaction.liveNodeRects,
+      poseOf: (id) => this.motions.pose(id),
+      departures: () => this.motions.departures(),
+      folded: () => this.foldedNow(),
       pdfPageLabels: this.pdfPageLabels,
       picture: (node, dark, page) => this.pictureOf(node, dark, page),
-      pageAnnotations: (path, page) => {
-        const annotations = this.pictureAnnotations?.forPage(path, page)
-        if (!annotations?.length) return null
-        const frame = pageFrame(this.pictures?.meta(pdfPageRef(path, page)))
-        return frame ? { frame, annotations } : null
+      contentLayer: () => this.gpuBoard,
+      pageAnnotations: (path, page) => this.pageAnnotationsOf(path, page),
+    })
+    this.gpuBoard?.destroy()
+    this.nearImages?.destroy()
+    const imageSizes = new ImageSizes({
+      vault: this.host.vault,
+      sourcePath: () => this.sourcePathForBoard(),
+      remote: this.remoteImages,
+    })
+    this.imageSizes = imageSizes
+    const nearImages = new NearImages({
+      win: this.context.getWindow(),
+      read: (path) => this.readImage(path),
+      ownWidth: (path) => imageSizes.get(path)?.w ?? null,
+      picture: (path) => this.pictures?.get(imageRef(path), false) ?? null,
+      onDecoded: () => this.gpuBoard?.markDirty(),
+    })
+    this.nearImages = nearImages
+    // Draws what it can typeset; where WebGL2 or its worker is not there,
+    // nothing, and every card shows as it would without it.
+    this.gpuBoard = new GpuBoard({
+      parent: viewport,
+      root,
+      style: typesetStyle,
+      view: this.core.getView,
+      viewportSize: () => this.getViewportSize(),
+      isMounted: (id) => this.shownByDom(id),
+      isSelected: (id) => this.selectedIds.has(id),
+      cache: {
+        store: this.pictureStores.typeset,
+        group: () => this.sourcePathForBoard(),
+      },
+      onTypeset: (ids) => {
+        for (const id of ids) {
+          this.edgeLayer.redrawPassageEdges(id)
+          // Where a hit of the find is in it is known now.
+          this.findMarks?.cardMoved(id)
+        }
+        // The images in them are wanted now.
+        this.pictures?.invalidate()
+      },
+      redrawOverview: () => this.overviewLayer?.markDirty(),
+      readNote: async (path) => {
+        try {
+          return await this.host.vault.readText(path)
+        } catch {
+          return null
+        }
+      },
+      typesetter: typesetClient,
+      imagePicture: (path, devicePx) => {
+        const page = pageOfKey(path)
+        return page
+          ? this.scenePagePicture(page.file, page.page)
+          : nearImages.get(path, devicePx)
+      },
+      pagePicture: (file, page) => {
+        const palette = this.overviewLayer?.pagePalette()
+        if (!palette) return null
+        return this.pictures?.get(pdfPageRef(file, page), palette.dark) ?? null
+      },
+      images: imageSizes,
+      layoutMath: (formulas) => this.host.math.layout(formulas),
+      reportError: (stage, error) => this.reportError(stage, error),
+      onScroll: (id) => {
+        this.passagesMoved(id)
+        this.findMarks?.cardMoved(id)
       },
     })
+    this.gpuBoard?.setNodes(this.drawableNodes())
+    this.unsubscribeRemoteImages?.()
+    this.unsubscribeRemoteImages = this.remoteImages.subscribe((key) => {
+      // Its cards are typeset again — drawn, or left to the DOM, by whether
+      // its bytes are kept — and their pictures made again.
+      this.gpuBoard?.imageLearned(key)
+      this.nearImages?.fileChanged(key)
+      this.pictures?.invalidate()
+    })
+    // The typesetter checked against the browser, from the console of a
+    // development build (./gpu/typesetCheck.ts); a release has none of it.
+    if (process.env.NODE_ENV === 'development') {
+      const board = this.gpuBoard
+      Object.assign(board.canvas, {
+        gpuBoard: board,
+        pictures: () => this.pictures,
+        find: () => this.find,
+      })
+      const checkDeps = () => ({
+        host: this.host,
+        root,
+        sourcePath: this.sourcePathForBoard(),
+        nodes: this.ownCardNodes,
+        drawnText: (id: string) => board.drawnText(id),
+        drawable: (id: string) => board.drawable(id),
+        typesetter: typesetClient,
+        style: typesetStyle,
+      })
+      Object.assign(board.canvas, {
+        checkTypeset: (ids?: readonly string[]) =>
+          checkTypeset(checkDeps(), ids),
+        showTypeset: (id: string | null, scale?: number) =>
+          showTypeset(checkDeps(), id, scale),
+      })
+    }
     viewport.appendChild(world)
     // The empty element a pan captures the pointer on, so that the grabbing
     // cursor comes from it and the viewport's own style never changes during
@@ -1924,7 +2374,6 @@ export class WhiteboardCanvas {
       this.context,
       viewport,
       world,
-      panCapture,
       // Every world-layer overlay that is counter-scaled instead of drawn in
       // world units, and nothing else: the camera writes the counter-scale
       // variable on each of these rather than once on `world`, because a
@@ -1944,9 +2393,10 @@ export class WhiteboardCanvas {
         isParseFailed: this.core.isParseFailed,
         isEditingWheelTarget: (target) =>
           this.editing.isEditing(nodeIdFromEventTarget(target)),
-        scrollFocusedCardBy: (target, deltaX, deltaY) =>
+        scrollFocusedCardBy: (target, deltaX, deltaY, cursor) =>
           this.focusedNodeId !== null &&
           (this.panPortalBy(target, deltaX, deltaY) ||
+            this.scrollReadCardBy(target, deltaY, cursor) ||
             (nodeIdFromEventTarget(target) === this.focusedNodeId &&
               this.cardRenderer.scrollCardContent(
                 this.focusedNodeId,
@@ -2060,8 +2510,10 @@ export class WhiteboardCanvas {
       clipOf: (id) => this.clipOf(id),
       sourcePathOf: (id) => this.sourcePathOf(id),
       scaleOf: (id) => this.scaleOf(id),
-      groupLabelFontPx: (id) => this.groupLabelFontPx(id),
-      spreadTitleMaxWidth: (id) => this.spreadTitleMaxWidthOf(id),
+      titleOf: (node) => this.titleOf(node),
+      titleScale: (id) => this.titleScaleOf(id),
+      groupMemberCount: (id) => this.memberCountOf(id),
+      expandGroup: (id) => this.runGroupAction(id, 'expand'),
       passageMarks: (id) => this.passageMarks(id),
       onPassagesMove: (id) => {
         this.edgeLayer.redrawPassageEdges(id)
@@ -2087,12 +2539,37 @@ export class WhiteboardCanvas {
       },
       // A card showing its content is one a picture can be taken of.
       onContentRendered: () => this.pictures?.invalidate(),
-      canBuildContent: () => this.canBuildContent,
+      // The GPU scene goes on drawing a card it draws until its DOM shows
+      // it, so that one built to be edited never shows its body empty; so
+      // does the overview canvas while it is still drawing the board, which
+      // it goes on doing until every card is shown (`settleOverviewLinger`).
+      drawnUnder: (id) =>
+        this.overviewChromeHidden || (this.gpuBoard?.drawable(id) ?? false),
+      onShown: () => this.overviewLayer?.markDirty(),
+      // An image on the web a card shows: remembered once the browser has
+      // shown it, and its bytes fetched (../host/remoteImages.ts).
+      onImageLoaded: (img) => {
+        const src = img.currentSrc || img.src
+        if (!isRemoteImage(src)) return
+        this.remoteImages.shown(src, {
+          w: img.naturalWidth,
+          h: img.naturalHeight,
+        })
+      },
+      canBuildContent: () => this.contentBuildsLeft > 0,
+      takeContentBuild: () => this.takeContentBuild(),
       pdfDraws: this.pdfDraws,
       drawPriority: (id) => this.distanceFromViewCenter(id),
       picture: (id, page) => {
+        const handed = this.spreadHandoffPictures.get(id)
+        if (handed) return handed
         const node = this.nodesById.get(id)
         return node ? this.pictureOf(node, false, page) : null
+      },
+      onPdfDrawn: (id) => {
+        // Shown in its own picture now: what was held for it can go.
+        this.spreadHandoffPictures.delete(id)
+        this.releaseFoldedCard(id)
       },
       queueContentSync: (id) => {
         this.contentSyncQueue.add(id)
@@ -2103,6 +2580,9 @@ export class WhiteboardCanvas {
       getMountedCount: () => this.engine.mounted.size,
       purgeNode: (id) => this.purgeNodeRuntime(id),
       seenScaleOf: (id) => this.seenScaleOf(id),
+      pageMemoryOf: (id) => this.pageMemoryOf(id),
+      onPageReport: (id, report) => this.rememberPage(id, report),
+      onPagePicture: (id, picture) => this.keepPagePicture(id, picture),
       getPdfStartPosition: (id) => {
         const node = this.core.getNode(id)
         return node?.type === 'file' ? node.startPage : undefined
@@ -2128,11 +2608,14 @@ export class WhiteboardCanvas {
       duplicateSelection: () => this.clipboard.duplicateSelection(),
       nudgeSelection: (x, y) => this.nudgeSelection(x, y),
       armSpacePan: () => this.interaction.armSpacePan(),
+      openFind: () => this.pdf.openReaderSearch() || this.openFind(),
     })
     this.registerBoardKeyLayers()
     this.editing = new EditingController({
       core: this.core,
       zoomInToEdit: (id) => this.zoomInToEdit(id),
+      editWhenBuilt: (id) => this.editWhenBuilt(id),
+      readByGpu: (id) => this.gpuBoard?.drawable(id) ?? false,
       onEditingChange: () => {
         this.toolbarController.refreshToolbar()
         // A card opened for typing, or closed: its text is drawn by an editor
@@ -2158,15 +2641,10 @@ export class WhiteboardCanvas {
         this.pinsRevision += 1
       },
       syncChips: (id) => this.cardGeneration.syncChips(id),
-      writeReadingWindow: (id, line, markdown) => {
+      writeReadingWindow: (id, line, offset) => {
         // Bare text shows all of itself; it has no window to remember.
         if (isPlainText(this.nodesById.get(id))) return
-        const board = this.boardWithSnappedWindow(
-          this.board,
-          id,
-          line,
-          markdown,
-        )
+        const board = boardWithReadingWindow(this.board, id, line, offset)
         if (board === this.board) return
         this.board = board
         this.syncBoardIndex()
@@ -2192,6 +2670,13 @@ export class WhiteboardCanvas {
       // Which pictures are nearest moved with it — the ones held past the
       // budget are the nearest ones.
       this.pictures?.invalidate()
+      // A title stops shrinking at a size on screen, and comes to it on the
+      // frame the zoom does, not the next visibility pass.
+      const { scale } = this.cameraController.view
+      if (scale !== this.titlesScaledAt) {
+        this.titlesScaledAt = scale
+        this.cardRenderer.syncTitleScales()
+      }
     })
     // Inside the viewport rather than the world: the toolbar is chrome, and
     // chrome does not zoom. Built last so it paints over the cards.
@@ -2201,7 +2686,9 @@ export class WhiteboardCanvas {
       getBoard: this.core.getBoard,
       getNode: this.core.getNode,
       getLiveRects: () => this.interaction.liveNodeRects,
-      getDrawnTitleRect: (id) => this.overviewLayer?.titleRect(id) ?? null,
+      titleRectOf: (id, rect) => this.titleRectOf(id, rect),
+      groupAction: (id, action) => this.runGroupAction(id, action),
+      isFolding: (id) => this.isFolding(id),
       getSelectedIds: this.core.getSelectedIds,
       getSelectedEdgeIds: this.core.getSelectedEdgeIds,
       getEdge: this.core.getEdge,
@@ -2306,7 +2793,7 @@ export class WhiteboardCanvas {
       viewportEl: viewport,
       viewportCenterWorld: () => this.dropImport.viewportCenterWorld(),
       deleteNodes: (ids) => this.deleteNodes(ids),
-      rebuildEdgesSvg: () => this.rebuildEdgesSvg(),
+      syncEdgesSvg: () => this.syncEdgesSvg(),
     })
     this.interaction = new InteractionController({
       core: this.core,
@@ -2314,6 +2801,7 @@ export class WhiteboardCanvas {
       worldEl: world,
       panCaptureEl: panCapture,
       interactionLayerEl: interactionLayer,
+      shownByElement: (id) => this.shownByElement(id),
       previewPathEl: preview,
       previewRunEls: { start: previewStartRun, end: previewEndRun },
       getNodesById: () => this.nodesById,
@@ -2362,7 +2850,7 @@ export class WhiteboardCanvas {
       onHoverChange: (id) => this.syncSpreadHover(id),
       overviewTitleLineAt: (point) =>
         this.overviewLayer?.titleLineAt(point) ?? null,
-      rebuildEdgesSvg: () => this.rebuildEdgesSvg(),
+      syncEdgesSvg: () => this.syncEdgesSvg(),
     })
     this.emptyHintEl = this.buildEmptyHint(doc, this.toolbarController.overlay)
     // Obsidian Canvas's top-right column, in the same overlay for the same
@@ -2409,6 +2897,11 @@ export class WhiteboardCanvas {
               this.cameraController.fitCameraToNodes(this.board.nodes),
           },
           {
+            label: `${this.t('find.open')}\n(${mod} F)`,
+            icon: 'search',
+            onSelect: () => this.openFind(),
+          },
+          {
             // The other way to see where you are; its switch sits with it.
             // The icon says which way it is set, struck through when off;
             // the tooltip says what a click will do.
@@ -2439,6 +2932,42 @@ export class WhiteboardCanvas {
         ],
       ],
     )
+    this.find = new FindController({
+      overlay: this.toolbarController.overlay,
+      t: (key) => this.t(key),
+      nodes: () => this.board.nodes,
+      readNote: async (path) => {
+        try {
+          return await this.host.vault.readText(path)
+        } catch {
+          return null
+        }
+      },
+      viewCenter: () => {
+        const view = this.worldViewportRect(0)
+        return {
+          x: (view.left + view.right) / 2,
+          y: (view.top + view.bottom) / 2,
+        }
+      },
+      reveal: (hit, source) => this.revealFindHit(hit, source),
+      showHits: (hits, current) => this.findMarks?.show(hits, current),
+    })
+    this.findMarks = new FindMarks(world, {
+      place: (hit, source) => {
+        const node = this.nodesById.get(hit.id)
+        const placed = node ? this.placeFindHit(hit, source) : null
+        if (!node || placed?.state !== 'visible') return null
+        return placed.lines.map((line) => ({
+          x: node.x + line.left,
+          y: node.y + line.top,
+          w: line.right - line.left,
+          h: line.bottom - line.top,
+        }))
+      },
+      requestFrame: (callback) =>
+        this.context.getWindow().requestAnimationFrame(callback),
+    })
     // A freshly built world element carries none of the old one's inline
     // custom properties, so the handle size has to be written again. It is
     // pushed from here rather than hard-coded in the stylesheet so it stays
@@ -2503,7 +3032,9 @@ export class WhiteboardCanvas {
     const target = event.target as Element | null
     const id = (target?.closest?.('[data-node-id]') as HTMLElement | null)
       ?.dataset.nodeId
-    if (id !== undefined) this.passagesMoved(id)
+    if (id === undefined) return
+    this.passagesMoved(id)
+    this.findMarks?.cardMoved(id)
   }
 
   /** Content-freshness: scoped to the whole vault ('' —
@@ -2514,9 +3045,11 @@ export class WhiteboardCanvas {
   private setupVaultSubscription(): void {
     this.vaultSubscriptionDisposer = this.host.vault.subscribe('', (event) => {
       if (event.type !== 'create') {
-        this.pictures?.fileChanged(
-          event.type === 'rename' ? event.oldPath : event.entry.path,
-        )
+        const path = event.type === 'rename' ? event.oldPath : event.entry.path
+        this.pictures?.fileChanged(path)
+        this.gpuBoard?.fileChanged(path)
+        this.find?.fileChanged(path)
+        this.nearImages?.fileChanged(path)
       }
       if (event.type === 'delete' && this.pdf.onFileDeleted(event.entry.path)) {
         return
@@ -2571,7 +3104,10 @@ export class WhiteboardCanvas {
   // -----------------------------------------------------------------------
 
   /**
-   * Records where a card is being read, as a source line on the node itself.
+   * Records where a card is being read on the node itself: the block its top
+   * edge is in and how far down it, as the one surface reading it has it
+   * (`readingWindowOf`) — what the card is drawn from when it is not
+   * focused, so it shows the same.
    *
    * Written straight to `this.board` rather than through `applyBoardChange`,
    * the way the camera is: moving a window is not a step anyone wants to undo
@@ -2579,17 +3115,119 @@ export class WhiteboardCanvas {
    * holds, which is the board as it was — the same deal the camera has.
    */
   private commitReadingWindow(id: NodeId): void {
-    const line = this.cardRenderer.getContentScrollLine(id)
+    const read = this.readingWindowOf(id)
     const page = this.cardRenderer.getPdfPosition(id)
     // A PDF card's window is a page rather than a line — the same field
     // idea (fileFormat.ts's `startPage`), in the unit the document speaks.
     const next =
-      line !== null
-        ? this.boardWithSnappedWindow(this.board, id, line)
+      read !== null
+        ? boardWithReadingWindow(this.board, id, read.line, read.offset)
         : page !== null
           ? boardWithPageWindow(this.board, id, page)
           : this.board
     this.commitWithoutHistory(next)
+  }
+
+  /** What an HTML card's page last reported of itself: what is waiting to
+   * be written, else what its node has. */
+  private pageMemoryOf(id: NodeId): PageMemory {
+    const waiting = this.unwrittenPages.get(id)
+    if (waiting) return waiting
+    const node = this.nodesById.get(id)
+    return node?.type === 'file'
+      ? { scroll: node.startScroll ?? 0, storage: node.storage ?? {} }
+      : { scroll: 0, storage: {} }
+  }
+
+  /**
+   * Takes what an HTML card's page reported, to be written to its node with
+   * the next batch. Outside the history altogether (`commitOutsideHistory`,
+   * and `keepPageMemory` on the way back): where a page was scrolled, or
+   * what its controls were set to, is where its reader left it, which no
+   * undo or redo takes back.
+   */
+  private rememberPage(id: NodeId, report: PageReport): void {
+    if (this.parseFailed || this.nodesById.get(id)?.type !== 'file') return
+    this.unwrittenPages.set(id, { ...this.pageMemoryOf(id), ...report })
+    if (this.pageWriteTimer !== null) return
+    this.pageWriteTimer = this.context.getWindow().setTimeout(() => {
+      this.pageWriteTimer = null
+      this.writePageMemories()
+    }, PAGE_MEMORY_WRITE_MS)
+  }
+
+  /** The stamp of the picture of the page `node` shows now; null when its
+   * file is not there. */
+  private pageStampOf(node: FileNode): string | null {
+    const mtime = this.fileMtime(node.file)
+    if (mtime === null) return null
+    const dark = this.context
+      .getDocument()
+      .body.classList.contains('theme-dark')
+    return pageStamp(mtime, node, dark)
+  }
+
+  /** A page drew a picture of itself as it was put away (cardRenderer.ts's
+   * `parkCard`): held and kept as the picture of its card, for the overview
+   * to show until the page is up again. */
+  private keepPagePicture(id: NodeId, picture: ImageBitmap): void {
+    const doc = this.context.getDocument()
+    const canvas = doc.createElement('canvas')
+    canvas.width = picture.width
+    canvas.height = picture.height
+    canvas.getContext('2d')?.drawImage(picture, 0, 0)
+    picture.close()
+    const letGo = (): void => {
+      canvas.width = 0
+      canvas.height = 0
+    }
+    const node = this.nodesById.get(id)
+    const stamp =
+      node?.type === 'file' &&
+      isPageNode(node) &&
+      this.sourcePathForBoard() !== ''
+        ? this.pageStampOf(node)
+        : null
+    if (!this.pictures || !node || stamp === null) {
+      letGo()
+      return
+    }
+    void this.pictures
+      .put({ ...this.pictureKeyOf(id), source: 'page' }, stamp, node.w, canvas)
+      .finally(letGo)
+  }
+
+  private writePageMemories(): void {
+    if (this.unwrittenPages.size === 0 || this.parseFailed) return
+    const next = this.withUnwrittenPages(this.board)
+    this.unwrittenPages.clear()
+    this.commitOutsideHistory(next)
+  }
+
+  /** `board` with what HTML cards' pages reported and is not written yet. */
+  private withUnwrittenPages(board: Board): Board {
+    let next = board
+    for (const [id, memory] of this.unwrittenPages) {
+      next = boardWithPageMemory(next, id, memory)
+    }
+    return next
+  }
+
+  private dropUnwrittenPages(): void {
+    if (this.pageWriteTimer !== null) {
+      this.context.getWindow().clearTimeout(this.pageWriteTimer)
+      this.pageWriteTimer = null
+    }
+    this.unwrittenPages.clear()
+  }
+
+  /** Where a card is being read: as the GPU scene has it for one it draws,
+   * as its preview has it for one built. */
+  private readingWindowOf(
+    id: NodeId,
+  ): Readonly<{ line: number; offset: number }> | null {
+    if (this.gpuDraws(id)) return this.gpuBoard?.readingPosition(id) ?? null
+    return this.cardRenderer.getContentReadingPosition(id)
   }
 
   /**
@@ -2632,13 +3270,14 @@ export class WhiteboardCanvas {
     else this.commitWithoutHistory(next)
     this.purgeNodeRuntime(id)
     this.interaction.refreshInteractionLayer()
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
   }
 
   /** The write path for board state that is not a step anyone would undo
    * (where a card is being read): written and saved, never recorded — the
    * same deal the camera has. */
-  private commitWithoutHistory(next: Board): void {
+  private commitWithoutHistory(proposed: Board): void {
+    const next = this.fitFrames(proposed)
     if (next === this.board) return
     const before = this.nodesById
     const changes = this.sources.commit(next)
@@ -2649,6 +3288,31 @@ export class WhiteboardCanvas {
       if (!before.has(node.id)) this.unrecordedCreations.add(node.id)
     }
     this.takeComposedBoard(next)
+    this.refreshChangedGroups(before)
+  }
+
+  /**
+   * The write path for what no undo takes back: an HTML card's page memory
+   * (`rememberPage`). Unlike `commitWithoutHistory`, nothing is kept for the
+   * next step to take in or for an undo to take back first — and an undo or
+   * redo puts the card's current memory on whatever it brings back
+   * (`applyHistoryChanges`). Only ever a change to existing nodes' memory,
+   * so no frame can move and no node is made.
+   */
+  private commitOutsideHistory(next: Board): void {
+    if (next === this.board) return
+    this.sources.commit(next)
+    this.takeComposedBoard(next)
+  }
+
+  /** Puts every mounted group that changed since `previous` in step with its
+   * node: a frame follows what it holds, so an edit to one card can change
+   * it (./canvas/cardRenderer.ts's `refreshGroup`). */
+  private refreshChangedGroups(previous: ReadonlyMap<NodeId, BoardNode>): void {
+    for (const node of this.groupNodes) {
+      const was = previous.get(node.id)
+      if (was && was !== node) this.cardRenderer.refreshGroup(node.id)
+    }
   }
 
   /**
@@ -2683,22 +3347,15 @@ export class WhiteboardCanvas {
       composed.edges.length !== next.edges.length ||
       composed.edges.some((edge, index) => edge !== next.edges[index])
     ) {
-      this.rebuildEdgesSvg()
+      this.syncEdgesSvg()
     }
   }
 
   /**
-   * Puts a reading window on a card, snapped to where a block starts.
-   *
-   * Snapped here, at the one moment it is written, because the card's surfaces
-   * cannot all honour an arbitrary line. The scrollable preview and the editor
-   * can begin mid block — they have a scroll offset to hide the top of one
-   * with — but a card that is not selected is a clipped one-pass render of
-   * just the slice it can show, and a slice can only begin flush at a block.
-   * Snapping there instead would leave that card sitting a block away from
-   * what the same card shows the moment it is selected. One quantum, one
-   * place: what is stored is already a block start, so every surface reads the
-   * same number and lands in the same spot.
+   * Puts a reading window on a card at the block `line` is in, from the text
+   * alone (../lod.ts's `blockStartLine`): for a window moved where no surface
+   * reading the card can say where its blocks start. A card is drawn from
+   * where a block starts, so a window begins at one.
    */
   private boardWithSnappedWindow(
     board: Board,
@@ -2726,7 +3383,16 @@ export class WhiteboardCanvas {
     return this.cardRenderer.getRuntime(id)?.noteText ?? null
   }
 
-  private applyBoardChange(next: Board, historyKey?: string): void {
+  /** `board` with every group's frame on what it holds now (domain/
+   * groups.ts's `fitGroups`), and every group just collapsed folded
+   * (domain/groupFold.ts): what every write of the board goes through, so
+   * no caller has to remember that moving a card can move a frame. */
+  private fitFrames(board: Board): Board {
+    return settleGroups(board, (id) => this.scaleOf(id))
+  }
+
+  private applyBoardChange(proposed: Board, historyKey?: string): void {
+    const next = this.fitFrames(proposed)
     if (next === this.board) return
     const previous = this.nodesById
     const changes = this.sources.commit(next)
@@ -2737,14 +3403,24 @@ export class WhiteboardCanvas {
     this.unrecordedCreations.clear()
     this.history.push(step, historyKey)
     this.takeComposedBoard(next)
+    this.refreshChangedGroups(previous)
+    // A group folded on the way in drew the edges to what it put away to
+    // its box instead: an edit that did not know it changed them.
+    if (next.edges !== proposed.edges) this.syncEdgesSvg()
     this.markEntering(previous)
   }
 
-  /** Records the nodes `nodesById` has and `previous` did not, as arriving. */
+  /** The nodes `nodesById` has and `previous` did not, shown arriving: each
+   * grows into its place out of a slightly smaller, transparent version of
+   * itself (NODE_ENTER_FROM_SCALE) — whatever draws it, and when its element
+   * mounts later, from where the arrival has got to. The scale is small on
+   * purpose: the motion only has to say "this is new", not travel. */
   private markEntering(previous: ReadonlyMap<NodeId, BoardNode>): void {
-    const now = this.context.getWindow().performance.now()
-    for (const id of this.nodesById.keys()) {
-      if (!previous.has(id)) this.entering.set(id, now)
+    for (const [id, node] of this.nodesById) {
+      if (previous.has(id) || node.type === 'group') continue
+      this.motions.settle(id, {
+        from: scaledAboutCentre(node, NODE_ENTER_FROM_SCALE, 0),
+      })
     }
   }
 
@@ -2774,7 +3450,10 @@ export class WhiteboardCanvas {
       : changes
     this.unrecorded = null
     this.unrecordedCreations.clear()
-    this.sources.apply(all)
+    // A page's memory is not the step's to put back.
+    this.sources.apply(
+      keepPageMemory(all, (file, id) => this.sources.nodeIn(file, id)),
+    )
     this.refreshFromSources({ clearSelection: true })
   }
 
@@ -2830,7 +3509,7 @@ export class WhiteboardCanvas {
       const kept = [...this.selectedIds].filter((id) => this.nodesById.has(id))
       if (kept.length !== this.selectedIds.size) this.setSelection(kept)
     }
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
     this.interaction.refreshInteractionLayer()
     this.recomputeVisibility()
     this.drainQueues()
@@ -2891,14 +3570,14 @@ export class WhiteboardCanvas {
     // The agent reads and writes boards the way the file has them, so it is
     // handed that shape and its answer is opened back up (domain/spread.ts).
     const own = this.sources.ownBoard
-    if (!own) return edit(collapseBoard(this.board))[1]
-    const current = collapseBoard(own)
+    if (!own) return edit(fileShape(this.board))[1]
+    const current = fileShape(own)
     const [edited, value] = edit(current)
     if (edited && edited !== current) {
       const path = this.sourcePathForBoard()
       const changes = changesBetween(
         composeBoard(own, path, () => null),
-        expandBoard(edited),
+        boardShape(edited),
         path,
       )
       this.sources.apply(changes)
@@ -3028,8 +3707,24 @@ export class WhiteboardCanvas {
         ?.el?.classList.remove(CARD_FOCUSED_CLASS)
     }
     this.focusedNodeId = next
+    // The card selected is read where the GPU scene draws it: scrolled
+    // there, its whole note typeset.
+    this.gpuBoard?.setReading(
+      next !== null && this.gpuDraws(next) ? next : null,
+    )
     if (next !== null) {
       this.cardRenderer.getRuntime(next)?.el?.classList.add(CARD_FOCUSED_CLASS)
+      // A preview kept from an earlier reading is still where it was left;
+      // the card has been drawn from its window since. Back to that, before
+      // it is seen.
+      const node = this.nodesById.get(next)
+      if (node?.type === 'text' || node?.type === 'file') {
+        this.cardRenderer.alignContent(
+          next,
+          node.startLine ?? 0,
+          node.startOffset ?? 0,
+        )
+      }
     }
     // Focus decides how much of a card's note is built, because the focused
     // card is the one that can be scrolled (cardRenderer's
@@ -3146,7 +3841,7 @@ export class WhiteboardCanvas {
     const board = updateEdge(this.board, edgeId, patch)
     if (board === this.board) return
     this.applyBoardChange(board)
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
   }
 
   /**
@@ -3207,8 +3902,7 @@ export class WhiteboardCanvas {
 
   /**
    * Brings what an edge end reaches into its card's view, when it is not in
-   * it already. A text passage moves the card's reading window to the block
-   * it is in; a PDF passage or page is gone to by the card's reader, or —
+   * it already. A text passage is turned to (`turnTextTo`); a PDF passage or page is gone to by the card's reader, or —
    * with no reader drawn yet — becomes the page the reader will open at.
    * Moving a window is reading, not editing: no history step, as scrolling
    * a card is none (`commitReadingWindow`).
@@ -3222,12 +3916,7 @@ export class WhiteboardCanvas {
       if (this.placePassage(node.id, anchor)?.state === 'visible') return
       const source = this.passageSource(node.id)
       const span = source === null ? null : resolveTextAnchor(source, anchor)
-      if (source === null || !span) return
-      const line = source.slice(0, span[0]).split('\n').length - 1
-      this.commitWithoutHistory(
-        this.boardWithSnappedWindow(this.board, node.id, line, source),
-      )
-      this.contentSyncQueue.add(node.id)
+      if (source !== null && span) this.turnTextTo(node.id, source, span)
       return
     }
     const target = anchor?.kind === 'pdf' ? anchor.page : page
@@ -3239,13 +3928,46 @@ export class WhiteboardCanvas {
     if (placement?.state === 'visible') return
     const reader = this.cardRenderer.getRuntime(node.id)?.pdfReader
     if (reader) {
-      reader.revealLocation(
-        target,
-        anchor?.kind === 'pdf' ? (anchor.selection ?? null) : null,
-      )
+      if (anchor?.kind === 'pdf') {
+        reader.revealPassage(anchor.page, anchor.quadPoints)
+      } else {
+        reader.revealLocation(target, null)
+      }
       return
     }
     this.commitWithoutHistory(boardWithPageWindow(this.board, node.id, target))
+  }
+
+  /**
+   * Turns a card to `span` of its `source`. One the GPU scene draws is
+   * opened to read (selected) and scrolled there: its whole note shows where
+   * the span is, to the line. Any other has its reading window moved to the
+   * block the span starts in, and a preview it has already follows.
+   */
+  private turnTextTo(
+    id: NodeId,
+    source: string,
+    span: readonly [number, number],
+  ): void {
+    if (this.gpuBoard?.drawable(id)) {
+      if (this.focusedNodeId !== id) this.setSelection([id])
+      const anchor = textAnchorAt(source, span)
+      const located = this.gpuBoard.readAt(id, (drawn) => {
+        const placed = placeDrawnLines(drawn, source, anchor, this.glyphAdvance)
+        return placed?.state === 'visible'
+          ? Math.min(...placed.lines.map((line) => line.top))
+          : null
+      })
+      if (located) return
+    }
+    const line = source.slice(0, span[0]).split('\n').length - 1
+    this.commitWithoutHistory(
+      this.boardWithSnappedWindow(this.board, id, line, source),
+    )
+    // A preview it already has stays where it was otherwise: its text is
+    // the same, so the window moving builds nothing anew.
+    this.cardRenderer.alignContent(id, line, 0)
+    this.contentSyncQueue.add(id)
   }
 
   /** World point an edge's chrome hangs from: the midpoint of its curve, the
@@ -3274,7 +3996,7 @@ export class WhiteboardCanvas {
     }
     this.applyBoardChange(board)
     this.setEdgeSelection([])
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
   }
 
   private deleteNodes(asked: readonly NodeId[]): void {
@@ -3287,6 +4009,13 @@ export class WhiteboardCanvas {
     // rather than leaving an editor mounted on a deleted card.
     this.editing.blurEditor(ids)
     let board = this.board
+    // A collapsed group deleted is its frame gone, as an open one's is: what
+    // it put away comes back out first, and stays.
+    for (const id of ids) {
+      if (isFolded(board.nodes.find((node) => node.id === id))) {
+        board = unfoldGroup(board, id)
+      }
+    }
     for (const id of ids) {
       if (board.nodes.some((node) => node.id === id))
         board = removeNode(board, id)
@@ -3298,9 +4027,9 @@ export class WhiteboardCanvas {
     this.clearSelection()
     this.interaction.refreshInteractionLayer()
     // Deleting cards cascades edge removal (operations.ts's removeCard) —
-    // the edge *set* changed, not just endpoint positions, so a full
-    // rebuild (rather than redrawEdgesForNodes) is the correct response.
-    this.rebuildEdgesSvg()
+    // the edge *set* changed, not just endpoint positions, so a sync
+    // (rather than redrawEdgesForNodes) is the correct response.
+    this.syncEdgesSvg()
   }
 
   // -----------------------------------------------------------------------
@@ -3322,27 +4051,192 @@ export class WhiteboardCanvas {
    */
   private createGroupFromSelection(): void {
     if (!this.canEdit) return
-    const nodes = this.board.nodes.filter((node) =>
-      this.selectedIds.has(node.id),
+    const id = this.nextNodeId()
+    const next = createGroup(
+      this.board,
+      { id, type: 'group', extra: {} },
+      this.selectedIds,
+      (node) => this.scaleOf(node),
     )
-    const rect = groupRectForNodes(nodes)
-    if (!rect) return
-    const group: GroupNode = {
-      id: this.nextNodeId(),
-      type: 'group',
-      x: Math.round(rect.x),
-      y: Math.round(rect.y),
-      w: Math.max(MIN_GROUP_SIZE.w, Math.round(rect.w)),
-      h: Math.max(MIN_GROUP_SIZE.h, Math.round(rect.h)),
-      extra: {},
-    }
-    this.applyBoardChange({
-      ...this.board,
-      nodes: [group, ...this.board.nodes],
-    })
+    if (!next) return
+    this.applyBoardChange(next)
     this.recomputeVisibility()
     this.drainQueues()
-    this.setSelection([group.id])
+    this.setSelection([id])
+  }
+
+  /**
+   * How much `id`'s title is scaled up to be read on screen
+   * (./canvas/nodeTitle.ts's `titleScale`), at its level: how many groups it
+   * is in, a size down for each (constants.ts's TITLE_MIN_SCREEN_PX).
+   */
+  private titleScaleOf(id: NodeId): number {
+    let depth = 0
+    for (
+      let at = this.parentGroups.get(id);
+      at;
+      at = this.parentGroups.get(at)
+    ) {
+      depth += 1
+    }
+    return titleScale(this.seenScaleOf(id), depth)
+  }
+
+  /** The title `node` wears, as everything that draws or places one is
+   * told (./canvas/nodeTitle.ts). */
+  private titleOf(node: BoardNode): Title | null {
+    return titleOf(node, {
+      t: this.core.t,
+      memberCount: (id) => this.memberCountOf(id),
+    })
+  }
+
+  private memberCountOf(id: NodeId): number {
+    const group = this.nodesById.get(id)
+    return group?.type === 'group'
+      ? groupMemberCount(group, this.board.nodes)
+      : 0
+  }
+
+  /** How wide titles lay out, in the font the DOM sets them in — read once,
+   * as the first is asked about. */
+  private titleMeasure(): TitleMeasure {
+    if (!this.titleMeasureOf) {
+      const style = this.context
+        .getWindow()
+        .getComputedStyle(this.context.contentEl)
+      const family =
+        style.getPropertyValue('--font-interface').trim() ||
+        style.fontFamily ||
+        'sans-serif'
+      this.titleMeasureOf = createTitleMeasure(family)
+    }
+    return this.titleMeasureOf
+  }
+
+  /**
+   * Where the toolbar stands over `id`'s title, world units, its node shown
+   * at `rect`: the title as it is with its node folded (./canvas/nodeTitle.ts's
+   * `titleBox`) — a group's over its box, a PDF's over its card — so the
+   * toolbar is in the same place folded or open. A title that fits its node
+   * folded is the same title open, and is stood over exactly; a longer one,
+   * cut short folded and whole open, is stood over its start. Null for a node
+   * that wears none.
+   */
+  private titleRectOf(id: NodeId, rect: CardRect): CardRect | null {
+    const node = this.nodesById.get(id)
+    const title = node ? this.titleOf(node) : null
+    if (!node || !title) return null
+    const unit = this.scaleOf(id)
+    // A PDF's card and its open spread's title node are already one page
+    // wide; a group open is its frame, and folded the width of its box.
+    const folded =
+      node.type === 'group'
+        ? { ...rect, w: collapsedGroupSize(1, unit).w }
+        : rect
+    return titleBox(
+      node,
+      folded,
+      this.titleMeasure().width(title),
+      this.titleScaleOf(id),
+      unit,
+    )
+  }
+
+  /** What the toolbar asks of a group, or a click on its collapsed box.
+   * "Fit to content" lets go of the size the frame was given by hand, and the
+   * frame is its members' again. */
+  private runGroupAction(id: NodeId, action: GroupAction): void {
+    if (!this.canEdit) return
+    switch (action) {
+      case 'fit':
+        this.applyBoardChange(releaseBounds(this.board, id))
+        break
+      case 'collapse':
+        // Gathered into the box first, and only then collapsed
+        // (`foldGroupAway`), which brings the board up to date itself.
+        void this.foldGroupAway(id)
+        return
+      case 'expand':
+        // Still on its way into its box: turned back.
+        if (!this.callOffFold(id)) this.openGroup(id)
+        return
+    }
+    this.recomputeVisibility()
+    this.drainQueues()
+    this.interaction.refreshInteractionLayer()
+  }
+
+  /**
+   * What every collapsed group on the board shows in its box, and where:
+   * each thing it holds — with what it carries — at the place the fold
+   * carried it to (domain/groups.ts's `collapsedGroupPlaces`), drawn by the
+   * board as it draws any card (`folded`). So the end of a group folding
+   * away is the box it leaves, not a picture of it swapped in; and what is
+   * in a box is typeset as sharp as the card it is, at any zoom. Not what
+   * the last cell stands in for, and not a group behind a portal.
+   */
+  private foldedShown(): readonly FoldedShown[] {
+    const portals = this.sources.composition.portals
+    const shown: FoldedShown[] = []
+    for (const box of this.board.nodes) {
+      if (!isFolded(box) || portalOf(box.id, portals)) continue
+      const stash = box.stash.nodes
+      const byId = new Map(stash.map((node) => [node.id, node]))
+      const members = box.members.flatMap((id) => {
+        const node = byId.get(id)
+        return node ? [node] : []
+      })
+      const places = collapsedGroupPlaces(
+        box,
+        members.map((member) => ({
+          id: member.id,
+          extent: groupMemberExtent(member, stash),
+        })),
+        this.scaleOf(box.id),
+      )
+      const moves = groupFoldMotions(places, (id) => {
+        const member = byId.get(id)
+        return member ? withCarried(member, stash) : []
+      })
+      for (const { node, motion } of moves) {
+        if (!motion.fade) {
+          shown.push({ node, pose: foldedPose(node, motion), box: box.id })
+        }
+      }
+    }
+    return shown
+  }
+
+  /**
+   * What the collapsed groups show in their boxes (`folded`), where each box
+   * is shown now: carried with it while a drag holds it somewhere the board
+   * does not have it yet, or a motion is taking it there — at the box's
+   * place on the board, it stayed behind as the box moved off without it.
+   * Not what is flying out of a box.
+   */
+  private foldedNow(): readonly Readonly<{ node: BoardNode; pose: Pose }>[] {
+    const live = this.interaction.liveNodeRects
+    return this.folded.flatMap((shown) => {
+      if (this.motions.isDeparting(shown.node.id)) return []
+      const box = this.nodesById.get(shown.box)
+      const at = this.motions.pose(shown.box) ?? live?.get(shown.box)
+      if (!box || !at || box.w === 0) return [shown]
+      const k = at.w / box.w
+      const { pose } = shown
+      return [
+        {
+          node: shown.node,
+          pose: {
+            ...pose,
+            x: at.x + (pose.x - box.x) * k,
+            y: at.y + (pose.y - box.y) * k,
+            w: pose.w * k,
+            h: pose.h * k,
+          },
+        },
+      ]
+    })
   }
 
   /**
@@ -3427,12 +4321,39 @@ export class WhiteboardCanvas {
    * a dragged card snaps to, so tidying and dragging agree about what "even"
    * means. */
   private tidySelection(): void {
+    const [only] = this.selectedIds
+    const single =
+      this.selectedIds.size === 1 ? this.nodesById.get(only) : undefined
+    if (isFolded(single)) {
+      this.tidyFolded(single.id)
+      return
+    }
     this.applyArrangement(
       tidyRects(
         arrangeTargets(this.board, this.selectedIds),
         GRID_WORLD_STEP_PX,
       ),
     )
+  }
+
+  /**
+   * Tidies what a collapsed group holds where it is put away: the group is
+   * opened on the board, what it holds tidied, and put away again, in one
+   * step. What it holds is the same things shown otherwise — in its box —
+   * so tidying it does what it does to the group open, and is undone alike.
+   */
+  private tidyFolded(id: NodeId): void {
+    if (!this.canEdit) return
+    const open = expandGroup(this.board, id)
+    const positions = carryGroupMembers(
+      open.nodes,
+      tidyRects(arrangeTargets(open, new Set([id])), GRID_WORLD_STEP_PX),
+    )
+    if (positions.size === 0) return
+    this.applyBoardChange(collapseGroup(setNodePositions(open, positions), id))
+    this.recomputeVisibility()
+    this.drainQueues()
+    this.interaction.refreshInteractionLayer()
   }
 
   /**
@@ -3449,16 +4370,19 @@ export class WhiteboardCanvas {
     if (!this.canEdit) return
     const target = this.nodesById.get(asked)
     const id = target?.type === 'pdf-page' ? target.parent : asked
+    // Still on its way into its card: turned back.
+    if (this.callOffFold(id)) return
     const node = this.nodesById.get(id)
     if (isSpreadTitle(node)) {
       await this.foldSpreadAway(id)
       return
     }
     if (!node || !isPdfNode(node)) return
+    // Opened again before its card had drawn: the copy over it is not of
+    // anything there any more.
+    this.releaseFoldedCard(id, true)
     if (node.spread) {
-      this.beginSpreadDeal(id, node)
-      this.commitSpreadToggle(id, openSpread(this.board, id))
-      this.dealOnOverview(id)
+      this.dealSpreadOut(id, node, openSpread(this.board, id))
       return
     }
     let sizes: readonly Readonly<{ width: number; height: number }>[]
@@ -3481,26 +4405,33 @@ export class WhiteboardCanvas {
       defaultSpreadColumns(sizes, metrics),
       metrics,
     )
-    this.beginSpreadDeal(id, now)
-    this.commitSpreadToggle(id, openSpread(this.board, id, layout))
-    this.dealOnOverview(id)
+    this.dealSpreadOut(id, now, openSpread(this.board, id, layout))
   }
 
-  /** The overview tier's deal: the canvas carries each sheet out of the
-   * card's corner, in the same order and timing as `playSpreadDeal`. */
-  private dealOnOverview(id: NodeId): void {
-    const deal = this.spreadDeal
-    if (!this.overview || !deal || deal.parent !== id) return
-    this.spreadDeal = null
-    for (const sheet of spreadPages(this.board, id)) {
-      this.overviewLayer?.animate(sheet.id, {
-        direction: 'in',
-        offset: { x: deal.origin.x - sheet.x, y: deal.origin.y - sheet.y },
-        delay: Math.min(
-          (sheet.page - 1) * SPREAD_DEAL_STAGGER_MS,
-          SPREAD_DEAL_MAX_DELAY_MS,
-        ),
-      })
+  /** Opens the spread of `card` onto `next`, its sheets dealt out of the
+   * card. */
+  private dealSpreadOut(id: NodeId, card: BoardNode, next: Board): void {
+    const lead = this.handOffLeadPage(id, card)
+    const settled = this.beginSpreadFold(id)
+    this.commitSpreadToggle(id, next)
+    const sheets = spreadPages(this.board, id)
+    this.dealOut(spreadMotions(sheets, card, lead, 'in'))
+    void this.motions.arrived(sheets.map((sheet) => sheet.id)).then(settled)
+  }
+
+  /**
+   * Marks spread `id` as folding into its card or being dealt out of it,
+   * until the function returned is called. A later fold of the same spread
+   * takes over: ending this one then leaves it be.
+   */
+  private beginSpreadFold(id: NodeId): () => void {
+    const fold = {}
+    this.spreadsInFold.set(id, fold)
+    this.spreadFrame?.sync()
+    return () => {
+      if (this.spreadsInFold.get(id) !== fold) return
+      this.spreadsInFold.delete(id)
+      this.spreadFrame?.sync()
     }
   }
 
@@ -3512,146 +4443,404 @@ export class WhiteboardCanvas {
       .matchMedia('(prefers-reduced-motion: reduce)').matches
   }
 
-  /** Arms the deal for a spread about to open from `card`: its sheets will
-   * leave the card's corner as they mount (`playSpreadDeal`), or, in the
-   * overview tier where nothing mounts, as the canvas draws them
-   * (`dealOnOverview`). */
-  private beginSpreadDeal(id: NodeId, card: BoardNode): void {
-    this.spreadDeal = this.prefersReducedMotion()
-      ? null
-      : {
-          parent: id,
-          origin: { x: card.x, y: card.y },
-          startedAt: this.context.getWindow().performance.now(),
-        }
+  /** The cards the GPU scene may be asked to draw: the board's own, and
+   * everything the collapsed groups hold (`heldCards`). */
+  private drawableNodes(): readonly BoardNode[] {
+    const held = this.board.nodes.flatMap((box) => this.heldCards(box))
+    return held.length === 0
+      ? this.ownCardNodes
+      : [...this.ownCardNodes, ...held]
   }
 
   /**
-   * A sheet of the spread just opened, dealt from the card's corner to its
-   * place: the page is seen coming out of the card it was in. Page order
-   * sets when it leaves (constants.ts's SPREAD_DEAL_*). Only `transform` and
-   * `opacity`, as a Web Animation, so nothing is left on the element.
+   * The cards collapsed group `box` holds, ready to be drawn as they are —
+   * not only what its box shows (`folded`): one click from being shown,
+   * they come out of the box drawn from the frame it opens on, rather than
+   * as stand-ins until what they show has been made again. So the GPU scene
+   * keeps their typesetting (`drawableNodes`) and the board their pictures
+   * (`wantedPictures`). None for anything else, or for a box behind a
+   * portal.
    */
-  private playSpreadDeal(id: NodeId): void {
-    const deal = this.spreadDeal
-    if (!deal) return
-    const now = this.context.getWindow().performance.now()
-    if (now - deal.startedAt > SPREAD_DEAL_WINDOW_MS) {
-      this.spreadDeal = null
-      return
-    }
-    const node = this.nodesById.get(id)
-    if (node?.type !== 'pdf-page' || node.parent !== deal.parent) return
-    const el = this.cardRenderer.getRuntime(id)?.el
-    if (!el) return
-    // In the sheet's own units (`nodeElementScale`), which its `transform`
-    // is in.
-    const scale = nodeElementScale(el)
-    const dx = (deal.origin.x - node.x) / scale
-    const dy = (deal.origin.y - node.y) / scale
-    el.animate(
-      [
-        { transform: `translate(${dx}px, ${dy}px)`, opacity: 0 },
-        { transform: 'none', opacity: 1 },
-      ],
-      {
-        duration: ARRANGE_ANIMATION_MS,
-        easing: ARRANGE_ANIMATION_EASING,
-        delay: Math.min(
-          (node.page - 1) * SPREAD_DEAL_STAGGER_MS,
-          SPREAD_DEAL_MAX_DELAY_MS,
-        ),
-        fill: 'backwards',
-      },
+  private heldCards(box: BoardNode): readonly BoardNode[] {
+    if (!isFolded(box)) return []
+    if (portalOf(box.id, this.sources.composition.portals)) return []
+    return box.stash.nodes.filter((node) => node.type !== 'group')
+  }
+
+  /** Whether `id` is on screen as an element of its own, rather than drawn
+   * by the overview canvas or not shown at all. */
+  private shownByElement(id: NodeId): boolean {
+    return (
+      this.cardRenderer.getRuntime(id)?.el != null &&
+      !this.cardRenderer.isParked(id)
     )
   }
 
+  /** Once a frame while anything is in motion (./canvas/motions.ts): the
+   * canvas draws it where it is shown, and its edges are drawn to it there —
+   * to where it rests, for one that has just stopped. */
+  private showMotions(): void {
+    // Picked up over a few frames, and drawn as it is each one — the
+    // elements by their own animations.
+    if (this.motions.lifting) this.overviewLayer?.markDirty()
+    if (this.motions.size === 0) return
+    const changed = this.motions.tick()
+    if (changed.size === 0) return
+    this.overviewLayer?.markDirty()
+    // In the overview tier the canvas draws the edges, to where things are
+    // shown; their DOM is out of the drawing, and writing to it would still
+    // cost a style recalculation over every edge on the board — paid, as it
+    // happens, by the next thing that asks for style (the canvas setting a
+    // font), every frame. The DOM was given where they end when the board
+    // changed.
+    if (this.overview) return
+    const shown = new Map<NodeId, CardRect>()
+    for (const { id, pose } of this.motions.moving()) shown.set(id, pose)
+    this.edgeLayer.redrawEdgesForNodes(changed, shown)
+  }
+
+  // -----------------------------------------------------------------------
+  // Folds: a PDF spread into its card, a group into its box.
+  //
+  // How each node moves is ./foldMotion.ts's, and showing it, on whichever
+  // hand draws the node, ./canvas/motions.ts's. What is here is the order of
+  // events around the board change: a fold opened is committed first, and
+  // what it opened is shown coming out of the fold (`dealOut`); a fold
+  // closed is gathered first (`gather`), and committed once everything has
+  // arrived.
+  // -----------------------------------------------------------------------
+
+  /** What a fold just opened, shown coming out of it: each node from where
+   * its motion folds it to where the board now has it. */
+  private dealOut(moves: readonly FoldMove[]): void {
+    for (const { node, motion } of moves) {
+      this.motions.settle(node.id, {
+        from: foldedPose(node, motion),
+        delay: motion.delay,
+        duration: FOLD_TRAVEL_MS,
+        onTop: motion.onTop,
+      })
+    }
+    this.overviewLayer?.markDirty()
+  }
+
   /**
-   * Closes a spread the way it opened, backwards: the sheets on screen slide
-   * into the corner the card comes back to (under the title, where the first
-   * page is) and fade, and only then is the spread closed and the card faded
-   * in where they went. A second ask while they travel is the
-   * same ask, and is let go.
+   * Gathers `moves` into their fold, and `frames` to their new rectangles
+   * alongside, each held where it arrives. True once everything has arrived;
+   * false, at once, for a fold of `key` already being gathered — a second
+   * ask while they travel is the same ask, and is let go — and false once
+   * they would have arrived, for one called off on the way (`callOffFold`),
+   * which also does `onCallOff`.
+   *
+   * Until it has closed, the fold is still open on the board, and the
+   * toolbar offers to open it — what calls it off (`isFolding`): a fold
+   * turns back wherever it has got to, as it does opening.
+   */
+  private async gather(
+    key: NodeId,
+    moves: readonly FoldMove[],
+    frames: readonly FrameMove[] = [],
+    onCallOff?: () => void,
+  ): Promise<boolean> {
+    if (this.folding.has(key)) return false
+    const callOff = () => {
+      this.ungather(moves, frames)
+      onCallOff?.()
+    }
+    for (const { node, motion } of moves) {
+      this.motions.move(node.id, foldedPose(node, motion), {
+        hold: true,
+        delay: motion.delay,
+        duration: FOLD_TRAVEL_MS,
+        onTop: motion.onTop,
+      })
+    }
+    for (const frame of frames) {
+      this.motions.move(frame.id, poseOf(frame.to), {
+        hold: true,
+        duration: FOLD_FRAME_MS,
+        reshape: true,
+      })
+    }
+    this.overviewLayer?.markDirty()
+    this.folding.set(key, callOff)
+    this.toolbarController.refreshToolbar()
+    await this.motions.arrived([
+      ...moves.map((move) => move.node.id),
+      ...frames.map((frame) => frame.id),
+    ])
+    if (this.folding.get(key) !== callOff) return false
+    this.folding.delete(key)
+    return true
+  }
+
+  /** Whether `key`'s things are on their way into its fold (`gather`). */
+  private isFolding(key: NodeId): boolean {
+    return this.folding.has(key)
+  }
+
+  /** Calls off the fold of `key` being gathered, if one is: everything goes
+   * back from where it is shown now. Whether one was. */
+  private callOffFold(key: NodeId): boolean {
+    const callOff = this.folding.get(key)
+    if (!callOff) return false
+    this.folding.delete(key)
+    callOff()
+    this.overviewLayer?.markDirty()
+    this.toolbarController.refreshToolbar()
+    return true
+  }
+
+  /** A gather called off — what it folded was closed, opened or removed
+   * some other way meanwhile: everything still there goes back to where the
+   * board has it. */
+  private ungather(
+    moves: readonly FoldMove[],
+    frames: readonly FrameMove[] = [],
+  ): void {
+    for (const { node } of moves) {
+      this.motions.settle(node.id, { duration: FOLD_TRAVEL_MS })
+    }
+    for (const frame of frames) {
+      this.motions.settle(frame.id, { duration: FOLD_FRAME_MS, reshape: true })
+    }
+  }
+
+  /** The page a spread about to open from `card` comes out of it on — its
+   * sheet is the card. That sheet is handed the card's sharp picture of it,
+   * so it does not go soft for the moment between the card going and the
+   * sheet drawing its own, with or without the motion. */
+  private handOffLeadPage(id: NodeId, card: BoardNode): number {
+    const lead = firstPage(card)?.page ?? 1
+    const sharp = this.cardRenderer.copyPdfPicture(id, lead)
+    if (sharp) this.spreadHandoffPictures.set(pdfPageNodeId(id, lead), sharp)
+    return lead
+  }
+
+  /**
+   * Closes a spread the way it opened, backwards: the sheets go back to
+   * where the card comes back to (under the title) by their motions
+   * (./foldMotion.ts) — the page the card will show whole and on top,
+   * wherever it was put. Only then is the spread closed — and where that
+   * sheet was an element, a copy of it is held over the card until its
+   * reader has drawn (`holdFoldedCard`), so the page stays the same piece of
+   * paper from start to end.
    */
   private async foldSpreadAway(id: NodeId): Promise<void> {
-    if (this.spreadsFolding.has(id)) return
     const title = this.nodesById.get(id)
     if (!title) return
     const corner = foldedCardOrigin(title)
-    const gathering: Animation[] = []
-    const onOverview = this.overview && !this.prefersReducedMotion()
-    if (onOverview) {
-      // No elements to animate: the canvas gathers the sheets instead, and
-      // the spread closes when they have arrived.
-      for (const sheet of spreadPages(this.board, id)) {
-        this.overviewLayer?.animate(sheet.id, {
-          direction: 'out',
-          offset: { x: corner.x - sheet.x, y: corner.y - sheet.y },
-          delay: 0,
-        })
-      }
-      this.spreadsFolding.add(id)
-      await new Promise((resolve) =>
-        this.context.getWindow().setTimeout(resolve, ARRANGE_ANIMATION_MS),
-      )
-      this.spreadsFolding.delete(id)
-      if (!isSpreadTitle(this.nodesById.get(id))) {
-        this.overviewLayer?.stopAnimating(
-          spreadPages(this.board, id).map((sheet) => sheet.id),
-        )
-        return
-      }
-      this.commitSpreadToggle(id, closeSpread(this.board, id))
-      this.overviewLayer?.animate(id, {
-        direction: 'in',
-        offset: { x: 0, y: 0 },
-        delay: 0,
-      })
+    const reader = title.type === 'file' ? title.readerRect : undefined
+    const card: SpreadRect = {
+      ...corner,
+      w: reader?.w ?? title.w,
+      h: reader?.h ?? title.h,
+    }
+    const lead = firstPage(title)?.page ?? 1
+    const moves = spreadMotions(spreadPages(this.board, id), card, lead, 'out')
+    const top = moves.find((move) => move.motion.onTop)?.node.id
+    // Asked again while its sheets travel: the same ask, let go (`gather`).
+    if (this.folding.has(id)) return
+    const settled = this.beginSpreadFold(id)
+    // Called off, the sheets are dealt back out from where they are: a fold
+    // of their own, which this one's end leaves be.
+    const dealtBack = () => {
+      const back = this.beginSpreadFold(id)
+      void this.motions.arrived(moves.map((move) => move.node.id)).then(back)
+    }
+    if (!(await this.gather(id, moves, [], dealtBack))) {
+      settled()
       return
-    }
-    if (!this.prefersReducedMotion()) {
-      for (const sheet of spreadPages(this.board, id)) {
-        const el = this.cardRenderer.getRuntime(sheet.id)?.el
-        if (!el) continue
-        const scale = nodeElementScale(el)
-        const dx = (corner.x - sheet.x) / scale
-        const dy = (corner.y - sheet.y) / scale
-        gathering.push(
-          el.animate(
-            [
-              { transform: 'none', opacity: 1 },
-              { transform: `translate(${dx}px, ${dy}px)`, opacity: 0 },
-            ],
-            {
-              duration: ARRANGE_ANIMATION_MS,
-              easing: ARRANGE_ANIMATION_EASING,
-              fill: 'forwards',
-            },
-          ),
-        )
-      }
-    }
-    if (gathering.length > 0) {
-      this.spreadsFolding.add(id)
-      // A sheet torn down mid-flight cancels its animation; that is not a
-      // reason to leave the spread open.
-      await Promise.allSettled(gathering.map((animation) => animation.finished))
-      this.spreadsFolding.delete(id)
     }
     if (!isSpreadTitle(this.nodesById.get(id))) {
-      // Closed or undone some other way meanwhile: the sheets that are still
-      // there are shown again, not left gathered and invisible.
-      for (const animation of gathering) animation.cancel()
+      this.ungather(moves)
+      settled()
       return
     }
+    // Copied, and put beside it in the world, while the sheet is still there:
+    // it goes with the spread.
+    const leadEl =
+      top !== undefined && this.shownByElement(top)
+        ? this.cardRenderer.getRuntime(top)?.el
+        : undefined
+    const transform = top === undefined ? null : this.motions.transformOf(top)
+    const cover =
+      leadEl?.isConnected && transform ? foldCoverOf(leadEl, transform) : null
+    if (cover) leadEl?.after(cover)
     this.commitSpreadToggle(id, closeSpread(this.board, id))
-    if (gathering.length === 0) return
-    this.cardRenderer
-      .getRuntime(id)
-      ?.el?.animate([{ opacity: 0 }, { opacity: 1 }], {
+    settled()
+    if (cover) {
+      this.holdFoldedCard(id, cover)
+      return
+    }
+    // The sheet that came back whole, drawn, is where the card is drawn now,
+    // at its width: the card simply takes its place. With none, the card
+    // fades in where the others went.
+    if (top !== undefined || moves.length === 0) return
+    this.motions.settle(id, { from: poseOf(card, 0) })
+  }
+
+  /**
+   * Collapses group `id` the way it will look collapsed: each thing it holds
+   * goes, whole and with what it carries, into its cell of the box — where
+   * the box will draw its picture of it (./foldMotion.ts) — while the frame,
+   * and every frame round it, closes onto the box. Only then is the group
+   * collapsed. What arrived on screen as elements is let go of where it
+   * stands, fading over the pictures the box now draws in the same places —
+   * all but what went into the last cell, which arrived faded.
+   */
+  private async foldGroupAway(id: NodeId): Promise<void> {
+    const group = this.nodesById.get(id)
+    if (group?.type !== 'group' || isFolded(group)) return
+    const settled = this.fitFrames(collapseGroup(this.board, id))
+    const box = settled.nodes.find((node) => node.id === id)
+    if (!box) return
+    const moves = this.groupFoldMoves(group, box, this.board.nodes)
+    const frames = this.frameMoves(this.board, settled)
+    // The count over the last cell comes in as what it counts goes there.
+    this.cardRenderer.foreshowGroupMore(id)
+    const unforeshow = () => this.cardRenderer.unforeshowGroupMore(id)
+    if (!(await this.gather(id, moves, frames, unforeshow))) return
+    const now = this.nodesById.get(id)
+    if (now?.type !== 'group' || isFolded(now)) {
+      this.ungather(moves, frames)
+      unforeshow()
+      return
+    }
+    // What went into the last cell faded on the way and is not there to see:
+    // fading it out again would start it back at whole, over the count.
+    for (const { node, motion } of moves) {
+      if (this.shownByElement(node.id))
+        this.purgeNodeRuntime(node.id, { exit: motion.fade ? false : 'fade' })
+    }
+    this.applyBoardChange(collapseGroup(this.board, id))
+    this.recomputeVisibility()
+    this.drainQueues()
+    this.interaction.refreshInteractionLayer()
+  }
+
+  /** Expands group `id` out of its box the way it collapsed, backwards: what
+   * it holds comes out of its cells to where it was, as the frame — and
+   * every frame round it — opens back out. */
+  private openGroup(id: NodeId): void {
+    const box = this.nodesById.get(id)
+    if (!isFolded(box)) return
+    const next = expandGroup(this.board, id)
+    const settled = this.fitFrames(next)
+    const group = settled.nodes.find((node) => node.id === id)
+    if (group?.type !== 'group') return
+    const moves = this.groupFoldMoves(group, box, settled.nodes)
+    const frames = this.frameMoves(this.board, settled)
+    this.applyBoardChange(next)
+    // What it put away is back, and the edges drawn to its box reach it.
+    this.syncEdgesSvg()
+    this.dealOut(moves)
+    for (const frame of frames) {
+      this.motions.settle(frame.id, {
+        from: poseOf(frame.from),
+        duration: FOLD_FRAME_MS,
+        reshape: true,
+      })
+    }
+    this.recomputeVisibility()
+    this.drainQueues()
+    this.interaction.refreshInteractionLayer()
+  }
+
+  /**
+   * How `group`'s things move between where they are in `nodes` and its box
+   * at `box`: each by the map its box draws its picture by
+   * (domain/groups.ts's `collapsedGroupPlaces`), with everything it carries.
+   */
+  private groupFoldMoves(
+    group: GroupNode,
+    box: SpreadRect,
+    nodes: readonly BoardNode[],
+  ): FoldMove[] {
+    const byId = new Map(nodes.map((node) => [node.id, node]))
+    const members = group.members.flatMap((member) => {
+      const node = byId.get(member)
+      return node ? [node] : []
+    })
+    const places = collapsedGroupPlaces(
+      { x: box.x, y: box.y, w: box.w, h: box.h },
+      members.map((member) => ({
+        id: member.id,
+        extent: groupMemberExtent(member, nodes),
+      })),
+      this.scaleOf(group.id),
+    )
+    return [
+      ...groupFoldMotions(places, (member) => {
+        const node = byId.get(member)
+        return node ? withCarried(node, nodes) : []
+      }),
+    ]
+  }
+
+  /** Every group's frame that is somewhere else in `after` than in
+   * `before`. */
+  private frameMoves(before: Board, after: Board): FrameMove[] {
+    const was = new Map(
+      before.nodes
+        .filter((node) => node.type === 'group')
+        .map((node) => [node.id, node]),
+    )
+    return after.nodes.flatMap((node): FrameMove[] => {
+      const from = node.type === 'group' ? was.get(node.id) : undefined
+      if (!from) return []
+      if (
+        from.x === node.x &&
+        from.y === node.y &&
+        from.w === node.w &&
+        from.h === node.h
+      ) {
+        return []
+      }
+      return [{ id: node.id, from, to: node }]
+    })
+  }
+
+  /**
+   * Keeps `cover` — a copy of the sheet that just went back into its card,
+   * already in the world where the sheet ended — over the folded card until
+   * the card's reader shows the pages it opens on in its own pictures
+   * (`releaseFoldedCard`, from the reader's `onDrawn`). A card mounting is a body with nothing in it, then a file
+   * being opened, then pages standing in for themselves until they are
+   * drawn; under the copy none of that is seen. Given up on after
+   * FOLD_COVER_MAX_MS, so a card that cannot draw is never hidden for long.
+   */
+  private holdFoldedCard(id: NodeId, cover: HTMLElement): void {
+    this.releaseFoldedCard(id, true)
+    const timer = this.context
+      .getWindow()
+      .setTimeout(() => this.releaseFoldedCard(id), FOLD_COVER_MAX_MS)
+    this.foldCovers.set(id, { cover, timer })
+    if (this.cardRenderer.pdfDrawn(id)) this.releaseFoldedCard(id)
+  }
+
+  /** Takes the copy held over a folded card away (`holdFoldedCard`): faded
+   * out, since the card under it may show its page from a little further
+   * down than the sheet did, or `now` when there is nothing left to show it
+   * over. */
+  private releaseFoldedCard(id: NodeId, now = false): void {
+    const held = this.foldCovers.get(id)
+    if (!held) return
+    this.foldCovers.delete(id)
+    this.context.getWindow().clearTimeout(held.timer)
+    const { cover } = held
+    if (now || this.prefersReducedMotion()) {
+      cover.remove()
+      return
+    }
+    const remove = () => cover.remove()
+    void cover
+      .animate([{ opacity: 1 }, { opacity: 0 }], {
         duration: ARRANGE_ANIMATION_MS,
         easing: ARRANGE_ANIMATION_EASING,
+        fill: 'forwards',
       })
+      .finished.then(remove, remove)
   }
 
   /**
@@ -3739,11 +4928,8 @@ export class WhiteboardCanvas {
         this.purgeNodeRuntime(nodeId)
       }
     }
-    // What was just spread out is new to the board, not arriving from off
-    // screen: its sheets are the same paper the card held.
-    for (const nodeId of this.nodesById.keys()) this.entering.delete(nodeId)
     this.setSelection([id])
-    this.rebuildEdgesSvg()
+    this.syncEdgesSvg()
     this.interaction.refreshInteractionLayer()
     this.recomputeVisibility()
     this.drainQueues()
@@ -3768,6 +4954,21 @@ export class WhiteboardCanvas {
     }
   }
 
+  /**
+   * Edit, asked of a card the GPU scene draws: it is built (or unparked), and the editor
+   * opens once it is (`openPendingEdit`). It leaves the selection first, as
+   * any card opened to edit does — which writes where it was read, so it is
+   * built from there.
+   */
+  private editWhenBuilt(id: NodeId): void {
+    this.setSelection([])
+    this.pendingEdit = {
+      id,
+      until: this.context.getWindow().performance.now() + PENDING_EDIT_WAIT_MS,
+    }
+    this.recomputeVisibility()
+  }
+
   /** Opens the card `zoomInToEdit` is waiting on, once it can be — or drops
    * the wait, if it has taken too long or the card has gone. */
   private openPendingEdit(now: number): void {
@@ -3779,7 +4980,7 @@ export class WhiteboardCanvas {
     }
     if (this.overview) return
     const runtime = this.cardRenderer.getRuntime(pending.id)
-    if (!runtime?.el) return
+    if (!runtime?.el || this.cardRenderer.isParked(pending.id)) return
     // A note card's editor needs the file's text first (enterEditMode).
     const node = this.nodesById.get(pending.id)
     if (node?.type === 'file' && isMarkdownPath(node.file)) {
@@ -3836,54 +5037,26 @@ export class WhiteboardCanvas {
     const next = setNodePositions(this.board, positions)
     if (next === this.board) return
     this.applyBoardChange(next, options?.historyKey)
-    const moved: { el: HTMLElement; dx: number; dy: number }[] = []
     for (const id of positions.keys()) {
       const el = this.cardRenderer.getRuntime(id)?.el
       const node = this.nodesById.get(id)
-      if (!el || !node) continue
-      el.style.left = `${node.x}px`
-      el.style.top = `${node.y}px`
+      if (!node) continue
+      if (el) {
+        el.style.left = `${node.x}px`
+        el.style.top = `${node.y}px`
+      }
+      // Not decoration: these commands move several cards at once and the
+      // user pointed at none of them — with no travel there is nothing on
+      // screen saying what happened or which cards it happened to.
       const from = before.get(id)
-      if (!from) continue
-      const dx = from.x - node.x
-      const dy = from.y - node.y
-      if (dx !== 0 || dy !== 0) moved.push({ el, dx, dy })
+      if (!from || options?.animate === false) continue
+      if (from.x === node.x && from.y === node.y) continue
+      this.motions.settle(id, { from: poseOf({ ...node, ...from }) })
     }
-    if (options?.animate !== false) this.animateArrangement(moved)
     this.edgeLayer.redrawEdgesForNodes(new Set(positions.keys()))
     this.interaction.refreshInteractionLayer()
     this.recomputeVisibility()
     this.drainQueues()
-  }
-
-  /**
-   * FLIP for an arrangement: the cards already carry their new `left`/`top`,
-   * so each is offset back to where it came from and animated to zero.
-   *
-   * Not decoration. These commands move several cards at once and the user
-   * pointed at none of them — with no travel there is nothing on screen saying
-   * what happened or which cards it happened to, and the command reads as "I
-   * pressed something, and maybe nothing occurred". Only `transform` is
-   * animated (CLAUDE.md), and as a Web Animation rather than a transition
-   * class, so nothing is left behind on the element for the next drag to
-   * inherit.
-   */
-  private animateArrangement(
-    moved: readonly { el: HTMLElement; dx: number; dy: number }[],
-  ): void {
-    if (moved.length === 0) return
-    if (this.prefersReducedMotion()) return
-    for (const { el, dx: worldX, dy: worldY } of moved) {
-      // In the card's own units (`nodeElementScale`), which its `transform`
-      // is in.
-      const scale = nodeElementScale(el)
-      const dx = worldX / scale
-      const dy = worldY / scale
-      el.animate(
-        [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }],
-        { duration: ARRANGE_ANIMATION_MS, easing: ARRANGE_ANIMATION_EASING },
-      )
-    }
   }
 
   /** Minted against `board` rather than `this.board` where a caller is
@@ -3915,9 +5088,8 @@ export class WhiteboardCanvas {
    * own. */
   private purgeNodeRuntime(
     id: NodeId,
-    options?: Readonly<{ exit?: boolean }>,
+    options?: Readonly<{ exit?: NodeExit }>,
   ): void {
-    this.entering.delete(id)
     // A run writing into a card that is going away has nowhere to land: the
     // stop settles it, and `planNodeCommit` finds no node to commit to.
     this.cardGeneration.stop(id)
@@ -3959,22 +5131,41 @@ export class WhiteboardCanvas {
       }
       this.lastRecomputeTime = now
     }
-    // Whether this frame builds card content. While the camera moves, only
-    // frames that follow an on-time one do: the work is priced by its effect
-    // on the frame it lands in, and that is the only place it can be read.
+    // How much card content this frame builds. While the camera moves, only
+    // frames that follow an on-time one do, one card each: the work is priced
+    // by its effect on the frame it lands in, and that is the only place it
+    // can be read. While it zooms, none do: where a zoom lands is not known
+    // until it does — what it brings on screen on the way it mostly takes
+    // off again (measured 2026-11-08: four of seven cards shown again during
+    // a zoom were parked again within 100ms) — and the cards built here
+    // cost a frame each (CONTENT_BUILDS_PER_MOVING_FRAME). While things on
+    // the board are in motion, none do either (`moving`). The board's
+    // drawing stands in for them until it stops.
     const sinceLastFrame =
       this.lastFrameAt === null ? 0 : now - this.lastFrameAt
     this.lastFrameAt = now
-    this.canBuildContent =
-      !this.interacting || sinceLastFrame <= FRAME_ON_TIME_MS
+    const onTime = this.framePace.onTime(sinceLastFrame)
+    const scale = this.cameraController.view.scale
+    if (scale !== this.lastFrameScale) {
+      this.lastFrameScale = scale
+      this.zoomChangedAt = now
+    }
+    const zooming = now - this.zoomChangedAt < INTERACTING_TIMEOUT_MS
+    this.contentBuildsLeft = !this.moving
+      ? Infinity
+      : !this.motions.playing && onTime && !zooming
+        ? CONTENT_BUILDS_PER_MOVING_FRAME
+        : 0
     this.drainQueues()
     this.pdfDraws.pump()
     this.pictures?.pump()
     this.settleOverviewLinger()
     this.openPendingEdit(now)
+    this.showMotions()
     // It draws the camera the world layer was just given, and the geometry
     // the queues above have just finished changing.
     this.overviewLayer?.render()
+    this.gpuBoard?.render(now)
     this.minimap?.render(now)
     // Over the cards as this frame draws them, the overview's titles
     // included — see ToolbarController.
@@ -3995,6 +5186,9 @@ export class WhiteboardCanvas {
       this.board,
       this.pinsRevision,
       this.engine.revision,
+      // What the GPU scene can draw, and the card a selection opens.
+      this.gpuBoard?.revision ?? 0,
+      this.gpuBoard ? this.selectedIds : null,
       // A new object each time: equal to nothing.
       this.interaction.liveNodeRects ? {} : null,
     ]
@@ -4023,7 +5217,12 @@ export class WhiteboardCanvas {
     this.updateOverviewState()
     const moved = this.interaction.liveNodeRects
     this.updateDrawnPortals()
-    if (this.sources.composition.portals.size === 0) {
+    this.keepPagesUp(rect)
+    if (
+      this.sources.composition.portals.size === 0 &&
+      !this.gpuBoard &&
+      this.overviewPages.size === 0
+    ) {
       if (this.overview) {
         // Two populations, one engine: groups keep their DOM at every tier
         // and are asked the ordinary question, cards are asked one they
@@ -4061,7 +5260,9 @@ export class WhiteboardCanvas {
     if (!this.overview) {
       this.edgeLayer.updateVisibility(rect, this.edgePinnedIds(moved))
     }
-    this.syncGroupLabelScale()
+    // Portals zoom on their own: what is behind one is seen at a new scale
+    // without the camera's changing.
+    this.cardRenderer.syncTitleScales()
   }
 
   /** Which open portals show what is behind them at a size the overview
@@ -4102,25 +5303,187 @@ export class WhiteboardCanvas {
     return this.drawnPortals.has(portal.id) ? 'drawn' : 'built'
   }
 
+  /** Whether a card's DOM shows it: mounted, and not waiting for its
+   * content with the GPU scene's drawing standing in for it
+   * (./canvas/cardRenderer.ts's `showsItself`). Until then the overview and
+   * the GPU scene draw it as one that is not mounted. */
+  private shownByDom(id: NodeId): boolean {
+    return this.engine.mounted.has(id) && this.cardRenderer.showsItself(id)
+  }
+
+  /** Mod+F, or the controls' find: the board's find, over whatever is
+   * being edited. */
+  private openFind(): boolean {
+    this.find?.open()
+    return this.find !== null
+  }
+
+  /** Brings a hit of the board's find to view: its card at a size it can
+   * be read at, and the hit in the middle of the viewport where the card
+   * shows it. A hit past what a long card shows opens the card to read
+   * (selects it) where the hit is, as an edge's end is turned to
+   * (`turnTextTo`) — and the card keeps that as where it is read from. */
+  private revealFindHit(hit: FindHit, source: string): void {
+    const node = this.nodesById.get(hit.id)
+    if (!node) return
+    const readable = OVERVIEW_RESTORE_SCALE * 1.25
+    if (this.cameraController.view.scale < readable) {
+      this.cameraController.focusNode(node, readable)
+      return
+    }
+    const placed = this.placeFindHit(hit, source)
+    if (placed && placed.state !== 'visible') {
+      this.setSelection([hit.id])
+      this.turnTextTo(hit.id, source, [hit.start, hit.end])
+      // Met at its top, where the hit's block now is.
+      const size = this.getViewportSize()
+      const half = size.height / 2 / this.cameraController.view.scale
+      this.cameraController.centerOn(
+        { x: node.x + node.w / 2, y: node.y + Math.min(node.h / 2, half) },
+        size,
+        { glide: true },
+      )
+      return
+    }
+    const box =
+      placed?.state === 'visible'
+        ? {
+            x: Math.min(...placed.lines.map((line) => line.left)),
+            y: Math.min(...placed.lines.map((line) => line.top)),
+            right: Math.max(...placed.lines.map((line) => line.right)),
+            bottom: Math.max(...placed.lines.map((line) => line.bottom)),
+          }
+        : { x: 0, y: 0, right: node.w, bottom: node.h }
+    this.cameraController.centerOn(
+      {
+        x: node.x + (box.x + box.right) / 2,
+        y: node.y + (box.y + box.bottom) / 2,
+      },
+      this.getViewportSize(),
+      { glide: true },
+    )
+  }
+
+  /** Where a hit of the find is on its card, line by line, in board units
+   * from the card's top left: from its DOM when it is built, else from what
+   * the GPU scene drew of it. */
+  private placeFindHit(
+    hit: FindHit,
+    source: string,
+  ):
+    | Readonly<{
+        state: 'visible'
+        lines: readonly Readonly<{
+          top: number
+          bottom: number
+          left: number
+          right: number
+        }>[]
+      }>
+    | Readonly<{ state: 'above' | 'below' }>
+    | null {
+    const anchor = textAnchorAt(source, [hit.start, hit.end])
+    const runtime = this.cardRenderer.getRuntime(hit.id)
+    if (runtime?.el && runtime.bodyEl && this.engine.mounted.has(hit.id)) {
+      const placed = placeTextLines(runtime.el, runtime.bodyEl, source, anchor)
+      if (placed?.state !== 'visible') return placed
+      const scale = nodeElementScale(runtime.el)
+      return {
+        state: 'visible',
+        lines: placed.lines.map((line) => ({
+          top: line.top * scale,
+          bottom: line.bottom * scale,
+          left: line.left * scale,
+          right: line.right * scale,
+        })),
+      }
+    }
+    const drawn = this.gpuBoard?.drawnText(hit.id) ?? null
+    return drawn
+      ? placeDrawnLines(drawn, source, anchor, this.glyphAdvance)
+      : null
+  }
+
   /** Whether a card is drawn by the canvas rather than built, at the size
    * it is seen at (`recomputeVisibility`). Groups keep their DOM at every
-   * tier. */
+   * tier, and so do the pages kept up (`keepPagesUp`). */
   private isDrawn(node: BoardNode): boolean {
     if (node.type === 'group') return false
     const tier = this.portalTierOf(node.id)
-    return tier === null ? this.overview : tier === 'drawn'
+    if (tier !== null) return tier === 'drawn'
+    if (this.overviewPages.has(node.id)) return false
+    return this.overview || this.gpuDraws(node.id)
+  }
+
+  /**
+   * Which HTML cards keep their pages in the overview tier: the ones in view
+   * nearest its middle, as many as may be up at once.
+   *
+   * A page is the one kind of card nothing but itself can show — the canvas
+   * has only a picture of how it last looked (pictures/pagePictures.ts) — and
+   * its frame scales with the board like any element, so zoomed out it is
+   * simply left up: a page that moves goes on moving. Not all of them, since
+   * a whole board is in view down here and each is a live page: as many as
+   * the pool keeps hidden (cardRenderer.ts's WEB_FRAME_POOL_CAPACITY), for
+   * the same reason. The rest are drawn, from their pictures.
+   */
+  private keepPagesUp(rect: WorldRect): void {
+    if (!this.overview || this.pageNodes.length === 0) {
+      this.overviewPages = NO_PINS
+      return
+    }
+    const cx = (rect.left + rect.right) / 2
+    const cy = (rect.top + rect.bottom) / 2
+    const inView: { id: NodeId; distance: number }[] = []
+    for (const node of this.pageNodes) {
+      if (
+        node.x >= rect.right ||
+        node.x + node.w <= rect.left ||
+        node.y >= rect.bottom ||
+        node.y + node.h <= rect.top
+      ) {
+        continue
+      }
+      inView.push({
+        id: node.id,
+        distance: Math.hypot(
+          node.x + node.w / 2 - cx,
+          node.y + node.h / 2 - cy,
+        ),
+      })
+    }
+    inView.sort((a, b) => a.distance - b.distance)
+    this.overviewPages = new Set(
+      inView.slice(0, OVERVIEW_PAGES_UP).map((page) => page.id),
+    )
+  }
+
+  /**
+   * Whether the GPU scene draws a card near to as well as far away, rather
+   * than its DOM being built: a card it can typeset whole (./gpu/gpuBoard.ts's
+   * `drawable`) that nothing needs the DOM of — not being typed or generated
+   * in, not under a gesture (pinned), not offering the chips an empty card
+   * selected does. The card selected is read there too (`setReading`).
+   */
+  private gpuDraws(id: NodeId): boolean {
+    if (!this.gpuBoard?.drawable(id)) return false
+    if (this.pinnedIds.has(id)) return false
+    if (this.cardGeneration.wantsChips(id)) return false
+    if (this.editing.isEditing(id) || this.pendingEdit?.id === id) return false
+    return !this.cardGeneration.isGenerating(id)
   }
 
   /** Every page of every open spread, the pages a folded PDF card shows
    * from where it was left, every image card's file, and every text and
-   * note card, with how far each is from the middle of the viewport — what
-   * pictures are made for, nearest first. */
+   * note card — on the board, or held by a collapsed group on it
+   * (`heldCards`) — with how far each is from the middle of the viewport:
+   * what pictures are made for, nearest first. */
   private *wantedPictures(): Iterable<WantedPicture> {
     const view = this.worldViewportRect(0)
     const cx = (view.left + view.right) / 2
     const cy = (view.top + view.bottom) / 2
     const boardPath = this.sourcePathForBoard()
-    const environment = this.pictureStyles?.environment ?? null
+    const look = this.typesetStyle?.hash ?? null
     // What can show: a card behind a portal that its frame hides has nothing
     // to picture.
     for (const node of this.visibilityNodes) {
@@ -4128,43 +5491,89 @@ export class WhiteboardCanvas {
         node.x + node.w / 2 - cx,
         node.y + node.h / 2 - cy,
       )
-      if (isCardPictured(node)) {
-        // Not before the look it would be of is known, and never a card
-        // being written in: what it shows is not on the board yet.
-        if (!environment || boardPath === '') continue
-        if (this.editing.isEditing(node.id)) continue
-        if (this.cardGeneration.isGenerating(node.id)) continue
-        const signature = cardSignature(
-          fileNodeOf(node),
-          node.type === 'file' ? this.fileMtime(node.file) : null,
-        )
-        if (signature === null) continue
+      yield* this.wantedPicturesOf(node, distance, boardPath, look)
+      // What a box holds is as far away as the box.
+      for (const held of this.heldCards(node)) {
+        yield* this.wantedPicturesOf(held, distance, boardPath, look)
+      }
+    }
+    // The images in the cards the GPU scene draws: textures there, made
+    // from these pictures.
+    if (this.gpuBoard) {
+      for (const image of this.gpuBoard.shownImages()) {
+        const node = this.nodesById.get(image.id)
+        if (!node) continue
         yield {
-          ...this.pictureKeyOf(node.id),
-          width: node.w,
-          distance,
-          stamp: cardStamp(signature, environment),
+          ...imageRef(image.path),
+          width: image.width,
+          distance: Math.hypot(
+            node.x + node.w / 2 - cx,
+            node.y + node.h / 2 - cy,
+          ),
+          stamp: '',
         }
-        continue
       }
-      if (node.type === 'pdf-page') {
-        const ref = pdfPageRef(node.file, node.page)
-        yield { ...ref, width: node.w, distance, stamp: '' }
-        continue
+    }
+  }
+
+  /** The pictures card `node` is shown with, `distance` from the middle of
+   * the viewport (`wantedPictures`). */
+  private *wantedPicturesOf(
+    node: BoardNode,
+    distance: number,
+    boardPath: string,
+    look: string | null,
+  ): Iterable<WantedPicture> {
+    if (isCardPictured(node)) {
+      // Not before the look it would be of is known, and never a card
+      // being written in: what it shows is not on the board yet.
+      if (look === null || boardPath === '') return
+      if (this.editing.isEditing(node.id)) return
+      if (this.cardGeneration.isGenerating(node.id)) return
+      // One the GPU scene draws itself, at every zoom, needs none.
+      if (this.gpuBoard?.drawsItself(node.id)) return
+      const signature = cardSignature(
+        fileNodeOf(node),
+        node.type === 'file' ? this.fileMtime(node.file) : null,
+      )
+      if (signature === null) return
+      yield {
+        ...this.pictureKeyOf(node.id),
+        width: node.w,
+        distance,
+        stamp: cardStamp(signature, look, this.remoteImages.revision),
       }
-      if (node.type === 'file' && fileNodeKind(node.file) === 'image') {
-        yield { ...imageRef(node.file), width: node.w, distance, stamp: '' }
-        continue
+      return
+    }
+    if (node.type === 'pdf-page') {
+      const ref = pdfPageRef(node.file, node.page)
+      yield { ...ref, width: node.w, distance, stamp: '' }
+      return
+    }
+    if (node.type === 'file' && fileNodeKind(node.file) === 'image') {
+      yield { ...imageRef(node.file), width: node.w, distance, stamp: '' }
+      return
+    }
+    if (node.type === 'file' && isPageNode(node)) {
+      const stamp = boardPath === '' ? null : this.pageStampOf(node)
+      if (stamp === null) return
+      yield {
+        ...this.pictureKeyOf(node.id),
+        source: 'page',
+        width: node.w,
+        distance,
+        stamp,
       }
-      if (!isPdfNode(node) || isSpreadTitle(node)) continue
-      // As many as the card holds at the widest page shape a document is
-      // likely to have, and the one cut off at the bottom.
-      const first = Math.floor(node.startPage ?? 1)
-      const shown = Math.ceil(node.h / (node.w * FOLDED_PAGE_MIN_ASPECT)) + 1
-      for (let page = first; page < first + shown; page += 1) {
-        const ref = pdfPageRef(node.file, page)
-        yield { ...ref, width: node.w, distance, stamp: '' }
-      }
+      return
+    }
+    if (!isPdfNode(node) || isSpreadTitle(node)) return
+    // As many as the card holds at the widest page shape a document is
+    // likely to have, and the one cut off at the bottom.
+    const first = Math.floor(node.startPage ?? 1)
+    const shown = Math.ceil(node.h / (node.w * FOLDED_PAGE_MIN_ASPECT)) + 1
+    for (let page = first; page < first + shown; page += 1) {
+      const ref = pdfPageRef(node.file, page)
+      yield { ...ref, width: node.w, distance, stamp: '' }
     }
   }
 
@@ -4177,6 +5586,7 @@ export class WhiteboardCanvas {
     key: string | null,
   ): void {
     this.overviewLayer?.markDirty()
+    if (source === 'image' || source === 'pdf') this.gpuBoard?.markDirty()
     if (key === null || source !== 'pdf') return
     const page = Number(key)
     for (const node of this.cardNodes) {
@@ -4184,6 +5594,55 @@ export class WhiteboardCanvas {
       if (node.file !== group) continue
       this.cardRenderer.getRuntime(node.id)?.pdfReader?.placeholderReady()
     }
+  }
+
+  /** A PDF page's annotations and where its PDF points land on its
+   * picture; null for a page with none, or no picture to land them on. */
+  private pageAnnotationsOf(
+    path: string,
+    page: number,
+  ): Readonly<{
+    frame: PageFrame
+    annotations: readonly PdfAnnotation[]
+  }> | null {
+    const annotations = this.pictureAnnotations?.forPage(path, page)
+    if (!annotations?.length) return null
+    const frame = pageFrame(this.pictures?.meta(pdfPageRef(path, page)))
+    return frame ? { frame, annotations } : null
+  }
+
+  /** A PDF page's picture as the GPU scene draws it (./gpu/pdfCards.ts):
+   * as the theme shows it, its annotations painted in — once for each
+   * picture and list of them. */
+  private scenePagePicture(file: string, page: number): ImageBitmap | null {
+    const palette = this.overviewLayer?.pagePalette()
+    const picture = palette
+      ? (this.pictures?.get(pdfPageRef(file, page), palette.dark) ?? null)
+      : null
+    if (!palette || !picture) return null
+    const shown = this.pageAnnotationsOf(file, page)
+    if (!shown) return picture
+    const kept = this.markedPages.get(picture)
+    if (
+      kept?.annotations === shown.annotations &&
+      kept.colors === palette.annotations
+    ) {
+      return kept.picture
+    }
+    kept?.picture.close()
+    const win = this.context.getWindow() as Window & typeof globalThis
+    const marked = withPageMarks(
+      picture,
+      pageMarks(shown.annotations, shown.frame, win.Path2D),
+      palette.annotations,
+      palette.dark,
+    )
+    this.markedPages.set(picture, {
+      annotations: shown.annotations,
+      colors: palette.annotations,
+      picture: marked,
+    })
+    return marked
   }
 
   /** The picture standing for `node` (./pictures), as the theme shows it —
@@ -4223,11 +5682,60 @@ export class WhiteboardCanvas {
     return null
   }
 
+  /** The images a card's picture lays out and draws
+   * (./pictures/typesetCards.ts): each one's own size, and those that can
+   * be drawn decoded no wider than `widthPx` — or than they are. */
+  private async cardImages(
+    markdown: string,
+    widthPx: number,
+  ): Promise<CardImages> {
+    const out: CardImages = { sizes: {}, bitmaps: {} }
+    const sizes = this.imageSizes
+    const win = this.context.getWindow()
+    if (!sizes) return out
+    for (const target of imageTargets(markdown)) {
+      const path = sizes.resolve(target)
+      const size = path === null ? null : await sizes.sizeOf(path)
+      if (!path || !size) continue
+      out.sizes[target] = size
+      if (!sizes.drawable(path) || target in out.bitmaps) continue
+      try {
+        const data = await this.readImage(path)
+        out.bitmaps[target] = await win.createImageBitmap(new Blob([data]), {
+          resizeWidth: Math.max(1, Math.min(size.w, widthPx)),
+          resizeQuality: 'medium',
+        })
+      } catch {
+        // Not one this WebView decodes (an SVG among them): its place.
+      }
+    }
+    return out
+  }
+
+  /** An image's bytes: a file's, or those kept of an image on the web
+   * (../host/remoteImages.ts). */
+  private readImage(path: string): Promise<ArrayBuffer> {
+    return isRemoteImage(path)
+      ? this.remoteImages.bytes(path)
+      : this.host.vault.readBinary(path)
+  }
+
+  /** The version of an image's bytes: a file's modification time; for an
+   * image on the web, whether they are kept — once kept they never change.
+   * Null when there are none. */
+  private imageVersion(path: string): number | null {
+    if (!isRemoteImage(path)) return this.fileMtime(path)
+    return this.remoteImages.kept(path) ? 1 : null
+  }
+
   private pictureRefOf(node: BoardNode, page?: number): PictureRef | null {
     if (isCardPictured(node)) return this.pictureKeyOf(node.id)
     if (node.type === 'pdf-page') return pdfPageRef(node.file, node.page)
     if (node.type === 'file' && fileNodeKind(node.file) === 'image') {
       return imageRef(node.file)
+    }
+    if (isPageNode(node)) {
+      return { ...this.pictureKeyOf(node.id), source: 'page' }
     }
     if (page !== undefined && isPdfNode(node)) {
       return pdfPageRef(node.file, page)
@@ -4348,8 +5856,11 @@ export class WhiteboardCanvas {
   }
 
   /**
-   * Ends the tier once the mount queue its exit filled has drained: the canvas
-   * stops drawing and the edge DOM comes back, in that one frame.
+   * Ends the tier once the mount queue its exit filled has drained and every
+   * card it mounted shows itself (a PDF card's reader, built only once the
+   * zoom stops, and showing its pages only once its file is open, is drawn
+   * here until then): the canvas stops drawing and the edge DOM comes back,
+   * in that one frame.
    *
    * Both, together, or neither. The canvas sits *behind* the world layer, so
    * while it is drawing the board, anything the world holds paints over its
@@ -4368,6 +5879,7 @@ export class WhiteboardCanvas {
   private settleOverviewLinger(): void {
     if (!this.overviewLingering) return
     if (this.engine.pendingMountCount > 0) return
+    if (this.cardRenderer.anyDrawnUnder()) return
     this.overviewLingering = false
     // Before the class comes off: the edges are counter-scaled by a variable
     // the camera stops writing to them while they are out of the drawing (see
@@ -4379,54 +5891,27 @@ export class WhiteboardCanvas {
     this.editing.syncEdgeRenameChrome()
   }
 
-  /**
-   * Keeps a group's label readable in the overview tier.
-   *
-   * The label is drawn in world units like everything else in the world layer,
-   * so at 0.05 it is a third of a pixel of type — and the frames are the only
-   * landmarks left down there, which unreadable ones are not. Counter-scaled
-   * to a floor of ~12 screen pixels while the tier lasts, and handed back to
-   * the stylesheet on the way out, where the label is part of the drawing
-   * again.
-   *
-   * Not the world layer's `--yolo-whiteboard-zoom-multiplier` treatment: that
-   * law (1/sqrt) is for chrome that should still grow with the zoom, and this
-   * is a floor. Written on the few dozen label elements rather than as a
-   * custom property — see cardRenderer's `setGroupLabelFontSize`.
-   */
-  private syncGroupLabelScale(): void {
-    this.cardRenderer.syncGroupLabelFontSizes()
-  }
-
-  /** The floor `syncGroupLabelScale` holds a group's label to, in the
-   * group's own units: by the scale the group is seen at, and while the
-   * cards around it are drawn rather than built — the board's own in the
-   * tier, a portal's while it draws what is behind it. */
-  private groupLabelFontPx(id: NodeId): number | null {
-    const tier = this.portalTierOf(id)
-    if (tier === null ? !this.overview : tier === 'built') return null
-    const seen = this.seenScaleOf(id)
-    return Math.max(
-      GROUP_LABEL_WORLD_FONT_PX,
-      OVERVIEW_GROUP_LABEL_MIN_SCREEN_PX / seen,
-    )
+  /** One of this frame's content builds, if any is left (`contentBuildsLeft`). */
+  private takeContentBuild(): boolean {
+    if (this.contentBuildsLeft <= 0) return false
+    this.contentBuildsLeft -= 1
+    return true
   }
 
   private drainQueues(): void {
+    // A parked card shown again pays for its content's style and layout at
+    // once, so it waits for a build of its own; until then the board's
+    // drawing goes on standing in for it.
     const { toMount, toUnmount } = this.engine.drain(
       MOUNT_QUOTA_PER_FRAME,
       UNMOUNT_QUOTA_PER_FRAME,
+      (id) => !this.cardRenderer.isParked(id) || this.takeContentBuild(),
     )
-    const now =
-      this.entering.size > 0 ? this.context.getWindow().performance.now() : 0
     for (const id of toMount) {
       this.cardRenderer.mountNode(id)
       this.interaction.adoptMountedCard(id)
-      this.playSpreadDeal(id)
-      const addedAt = this.entering.get(id)
-      if (addedAt === undefined) continue
-      this.entering.delete(id)
-      if (now - addedAt <= NODE_ENTER_WINDOW_MS) this.cardRenderer.playEnter(id)
+      // Mounted partway through a motion: shown where it has got to.
+      this.motions.attach(id)
     }
     for (const id of toUnmount) this.cardRenderer.unmountNode(id)
     if (toMount.length > 0 || toUnmount.length > 0) {
@@ -4453,7 +5938,7 @@ export class WhiteboardCanvas {
   private drainContentSync(): void {
     let started = 0
     for (const id of this.contentSyncQueue) {
-      if (!this.canBuildContent) return
+      if (this.contentBuildsLeft <= 0) return
       if (started >= CONTENT_BUILD_START_CAP_PER_FRAME) return
       this.contentSyncQueue.delete(id)
       started += 1
@@ -4474,7 +5959,7 @@ export class WhiteboardCanvas {
   // comment for the two redraw paths and why endpoint coordinates always
   // come from board data, never the DOM). What stays here is board-edge
   // bookkeeping (`boardEdgesById`) and re-applying the *selection* after a
-  // rebuild has replaced every path element — a concern of `selectedEdgeIds`,
+  // sync has given a changed edge new elements — a concern of `selectedEdgeIds`,
   // which this class owns, not of edge drawing.
   // -----------------------------------------------------------------------
 
@@ -4488,11 +5973,10 @@ export class WhiteboardCanvas {
     for (const id of this.engine.mounted) this.cardGeneration.syncChips(id)
   }
 
-  private rebuildEdgesSvg(): void {
-    this.edgeLayer.rebuildEdgesSvg(this.board.edges)
-    // A rebuild starts every edge visible; cull the off-screen ones now rather
-    // than leaving a board's worth of them in the document until the next
-    // visibility tick.
+  private syncEdgesSvg(): void {
+    this.edgeLayer.syncEdges(this.board.edges)
+    // A new edge starts visible; cull the off-screen ones now rather than
+    // leaving them in the document until the next visibility tick.
     if (this.viewportEl) {
       this.edgeLayer.updateVisibility(this.worldViewportRect(), this.pinnedIds)
     }
@@ -4503,7 +5987,7 @@ export class WhiteboardCanvas {
   }
 
   /** Drops selected ids whose edge is gone and re-applies the class to the
-   * rest, after a rebuild has replaced every path element. */
+   * rest, after a sync has given changed edges new elements. */
   private restoreEdgeSelection(): void {
     const surviving = Array.from(this.selectedEdgeIds).filter((id) =>
       this.boardEdgesById.has(id),
@@ -4536,7 +6020,7 @@ export class WhiteboardCanvas {
     this.cardRenderer.destroyAll()
     this.pinnedIds.clear()
     this.pinsRevision += 1
-    this.entering.clear()
+    this.motions.destroy()
     this.contentSyncQueue.clear()
     this.engine.reset()
     this.edgeLayer.clearEdgesSvg()
@@ -4658,6 +6142,7 @@ export class WhiteboardCanvas {
       this.passagesMoved(id)
       this.refreshPassageMarks()
     })
+    this.findMarks?.cardMoved(id)
   }
 
   /** Where a passage's ends are on screen in `id`'s card, while the card
@@ -4800,10 +6285,11 @@ export class WhiteboardCanvas {
     this.pdf.markPassage(passage.reader, passage.selection)
   }
 
-  /** A highlight opened in a PDF card, or the one opened let go: its
-   * passage is what the connection points pull an edge from, as a
-   * selection's is — the same anchor, the highlight already marking it. */
-  private selectHighlight(id: NodeId, anchor: HighlightAnchor | null): void {
+  /** An annotation opened in a PDF card — a highlight or a framed area — or
+   * the one opened let go: what it marks is what the connection points pull
+   * an edge from, as a selection's passage is, the annotation already
+   * marking it. */
+  private selectHighlight(id: NodeId, anchor: EdgeAnchor | null): void {
     if (!anchor) {
       if (!this.highlightSelected) return
       this.highlightSelected = false
@@ -4814,10 +6300,7 @@ export class WhiteboardCanvas {
     this.passageSelection += 1
     this.textPassageSelected = false
     this.highlightSelected = true
-    this.passagePoints?.setSource({
-      nodeId: id,
-      anchor: { kind: 'pdf', ...anchor },
-    })
+    this.passagePoints?.setSource({ nodeId: id, anchor })
   }
 
   /** Text selected in a PDF card, or the selection gone: the passage it
@@ -4862,7 +6345,15 @@ export class WhiteboardCanvas {
     if (anchor.kind === 'text') {
       const runtime = this.cardRenderer.getRuntime(id)
       const source = this.passageSource(id)
-      if (!runtime?.el || !runtime.bodyEl || source === null) return null
+      if (source === null) return null
+      if (!runtime?.el || !runtime.bodyEl) {
+        // Drawn by the GPU scene rather than built: placed in what it laid
+        // out.
+        const drawn = this.gpuBoard?.drawnText(id)
+        return drawn
+          ? placeDrawnPassage(drawn, source, anchor, this.glyphAdvance)
+          : null
+      }
       return inBoardUnits(
         placeTextPassage(runtime.el, runtime.bodyEl, source, anchor),
         runtime.el,
@@ -4914,14 +6405,6 @@ export class WhiteboardCanvas {
     )
   }
 
-  /** How wide an open spread's title may run (domain/spread.ts's
-   * `spreadTitleMaxWidth`). */
-  private spreadTitleMaxWidthOf(id: NodeId): number {
-    const title = this.nodesById.get(id)
-    if (!title) return 0
-    return spreadTitleMaxWidth(title, spreadPages(this.board, id))
-  }
-
   private syncBoardIndex(): void {
     this.nodesById = new Map(this.board.nodes.map((node) => [node.id, node]))
     this.portalNodes = this.board.nodes.filter(isPortal)
@@ -4935,7 +6418,12 @@ export class WhiteboardCanvas {
             return !clip || overlaps(node, clip)
           })
     this.cardNodes = this.board.nodes.filter((node) => node.type !== 'group')
+    this.pageNodes = this.cardNodes.filter(isPageNode)
+    this.folded = this.foldedShown()
+    this.gpuBoard?.setNodes(this.drawableNodes())
+    this.find?.boardChanged()
     this.groupNodes = this.board.nodes.filter((node) => node.type === 'group')
+    this.parentGroups = groupParents(this.board.nodes)
     this.boardEdgesById = new Map(
       this.board.edges.map((edge) => [edge.id, edge]),
     )
@@ -4943,7 +6431,6 @@ export class WhiteboardCanvas {
     this.spreadFrame?.sync()
     this.passagePoints?.sync()
     this.passageHandles?.sync()
-    this.cardRenderer.syncSpreadTitleWidths()
     this.pictures?.retain()
     const pdfs = new Set<string>()
     for (const wanted of this.wantedPictures()) {
@@ -5021,8 +6508,9 @@ export class WhiteboardCanvas {
         void this.refreshMountedNoteCard(id, runtime, path)
         continue
       }
-      // Anything else has no text to re-read, and its resource URL carries
-      // the file's mtime — so the way to show new bytes is a new element.
+      // Anything else has no text kept to compare, and what it shows is
+      // keyed by the file's mtime (a resource URL, an HTML page's
+      // `livePage`) — so a re-render shows the new bytes.
       void this.cardRenderer.renderCardPreview(id)
     }
   }

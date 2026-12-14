@@ -44,6 +44,7 @@ import {
   createRepeatedToolFailureGuardState,
 } from './repeated-tool-failure-guard'
 import { estimateContinuationRequestContextTokens } from './requestContextEstimate'
+import { canDelegateSubagent } from './run-kind'
 import { AgentRuntime } from './runtime'
 import { buildSubagentParentContext } from './subagent/parent-context'
 import { AgentToolGateway } from './tool-gateway'
@@ -144,13 +145,13 @@ export class NativeAgentRuntime implements AgentRuntime {
       workspaceScope: input.workspaceScope,
       allowedSkillPaths: input.allowedSkillPaths,
       apiType: input.apiType,
-      subagentParentContext: input.systemPromptOverride
-        ? undefined
-        : buildSubagentParentContext(input, this.loopConfig),
-      isSubagentChildRun: Boolean(input.systemPromptOverride),
+      subagentParentContext: canDelegateSubagent(input.runKind)
+        ? buildSubagentParentContext(input, this.loopConfig)
+        : undefined,
+      runKind: input.runKind,
       toolApprovalConversationId: input.toolApprovalConversationId,
       blockedCommandPrefixes: input.blockedCommandPrefixes,
-      bypassToolApproval: input.bypassToolApproval,
+      isToolApprovalBypassed: input.isToolApprovalBypassed,
       bashReadOnly: input.bashReadOnly,
       moduleToolApprovalPolicies: input.moduleToolApprovalPolicies,
       capabilityOverrides: input.capabilityOverrides,
@@ -221,6 +222,7 @@ export class NativeAgentRuntime implements AgentRuntime {
                   const midRun = currentTurnRequestMessages.length > 0
                   await this.compactIfOverThreshold({
                     input,
+                    signal: abortSignal,
                     conversationMessages: [
                       ...historyMessages,
                       ...this.messages,
@@ -268,6 +270,7 @@ export class NativeAgentRuntime implements AgentRuntime {
                   modePersonaModuleId: input.modePersonaModuleId,
                   moduleChatModeId: input.moduleChatModeId,
                   contextPolicy: input.contextPolicy,
+                  project: input.project,
                   transientRequestMessages: resumedMessageForTurn
                     ? [
                         {
@@ -277,16 +280,11 @@ export class NativeAgentRuntime implements AgentRuntime {
                       ]
                     : undefined,
                   resumeAssistantMessage: resumedMessageForTurn,
-                  geminiTools: input.geminiTools,
                   ...(input.session ? { session: input.session } : {}),
                   ...(input.nativeToolPolicy
                     ? { nativeToolPolicy: input.nativeToolPolicy }
                     : {}),
-                  ...(input.session ? { session: input.session } : {}),
-                  ...(input.nativeToolPolicy
-                    ? { nativeToolPolicy: input.nativeToolPolicy }
-                    : {}),
-                  systemPromptOverride: input.systemPromptOverride,
+                  runKind: input.runKind,
                   onAssistantMessage: (assistantMessage) => {
                     this.upsertAssistantMessage(assistantMessage)
                     this.notifySubscribers()
@@ -397,6 +395,7 @@ export class NativeAgentRuntime implements AgentRuntime {
 
                   await this.applyCompaction({
                     input,
+                    signal: abortSignal,
                     conversationMessages,
                     pendingAnchorMessageId: guardedToolMessage.id,
                     summaryRequest: {
@@ -515,10 +514,12 @@ export class NativeAgentRuntime implements AgentRuntime {
    */
   private async compactIfOverThreshold({
     input,
+    signal,
     conversationMessages,
     midRunRequest,
   }: {
     input: AgentRuntimeRunInput
+    signal: AbortSignal
     conversationMessages: ChatMessage[]
     /**
      * This run's previous turn: the request it actually sent and the messages
@@ -599,6 +600,7 @@ export class NativeAgentRuntime implements AgentRuntime {
 
     await this.applyCompaction({
       input,
+      signal,
       conversationMessages,
       pendingAnchorMessageId: conversationMessages[anchorIndex].id,
       summaryRequest,
@@ -619,12 +621,14 @@ export class NativeAgentRuntime implements AgentRuntime {
    */
   private async applyCompaction({
     input,
+    signal,
     conversationMessages,
     pendingAnchorMessageId,
     summaryRequest,
     buildState,
   }: {
     input: AgentRuntimeRunInput
+    signal: AbortSignal
     conversationMessages: ChatMessage[]
     pendingAnchorMessageId: string
     summaryRequest: CompactionSummaryRequest
@@ -638,6 +642,7 @@ export class NativeAgentRuntime implements AgentRuntime {
         providerClient: input.providerClient,
         model: input.model,
         ...summaryRequest,
+        signal,
       })
       const nextCompaction = await buildState(summary)
       if (nextCompaction) {
@@ -665,6 +670,8 @@ export class NativeAgentRuntime implements AgentRuntime {
           modePersonaModuleId: input.modePersonaModuleId,
           moduleChatModeId: input.moduleChatModeId,
           contextPolicy: input.contextPolicy,
+          project: input.project,
+          runKind: input.runKind,
         })
           .then((estimatedNextContextTokens) => {
             const saved =

@@ -48,6 +48,7 @@ import {
 import { ChatModel } from '../../../types/chat-model.types'
 import { EmbeddingModel } from '../../../types/embedding-model.types'
 import { LLMProvider } from '../../../types/provider.types'
+import { isInstanceOf } from '../../../utils/dom/window-context'
 import { resolveProviderDisplayBaseUrl } from '../../../utils/llm/provider-base-url'
 import { providerSupportsEmbedding } from '../../../utils/llm/provider-config'
 import { openExternalLink } from '../../../utils/openExternalLink'
@@ -55,8 +56,8 @@ import { ObsidianButton } from '../../common/ObsidianButton'
 import { ObsidianSetting } from '../../common/ObsidianSetting'
 import { ObsidianTextInput } from '../../common/ObsidianTextInput'
 import { ObsidianToggle } from '../../common/ObsidianToggle'
+import { useSortableDragSensors } from '../../common/useSortableDragSensors'
 import { useOptimisticOrder } from '../common/useOptimisticOrder'
-import { useSortableDragSensors } from '../common/useSortableDragSensors'
 import { AddChatModelModal } from '../modals/AddChatModelModal'
 import { AddEmbeddingModelModal } from '../modals/AddEmbeddingModelModal'
 import { ConnectivityTestModal } from '../modals/ConnectivityTestModal'
@@ -1791,7 +1792,7 @@ export function ProvidersAndModelsSection({
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target
-      if (!(target instanceof Element)) {
+      if (!isInstanceOf(target, Element)) {
         return
       }
 

@@ -4,6 +4,8 @@ export type RuntimeComponentId =
   | 'bash-engine'
   | 'embedding-engine'
   | 'claude-agent-sdk'
+  | 'mathjax-engine'
+  | 'visual-engine'
 
 export type RuntimeComponentDefinition<TApi = unknown> = Readonly<{
   id: RuntimeComponentId

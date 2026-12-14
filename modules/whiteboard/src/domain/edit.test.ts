@@ -273,6 +273,132 @@ describe('applyBoardEdit — connect and group', () => {
     ).toMatchObject({ ok: false })
   })
 
+  describe('to a page of a PDF', () => {
+    function pdf(pages?: number): BoardNode {
+      return {
+        id: 'c-pdf',
+        type: 'file',
+        x: 0,
+        y: 0,
+        w: 390,
+        h: 494,
+        file: 'Papers/paper.pdf',
+        ...(pages === undefined
+          ? {}
+          : {
+              spread: {
+                open: true,
+                title: { x: 0, y: -45, w: 390, h: 39 },
+                pages: Array.from({ length: pages }, (_, index) => ({
+                  x: index * 416,
+                  y: 0,
+                  w: 390,
+                  h: 494,
+                })),
+              },
+            }),
+        extra: {},
+      }
+    }
+
+    it('records the page the end is on', () => {
+      const board = boardWith([pdf(), card('c-a', 600, 0)])
+      const result = ok(
+        apply(board, { connect: [{ from: 'c-a', to: 'c-pdf', toPage: 3 }] }),
+      )
+      expect(result.board.edges[0]).toMatchObject({
+        fromNode: 'c-a',
+        toNode: 'c-pdf',
+        toPage: 3,
+      })
+      expect(result.board.edges[0]).not.toHaveProperty('fromPage')
+    })
+
+    it('rejects a page on a card that is not a PDF', () => {
+      const board = boardWith([pdf(), card('c-a', 600, 0)])
+      expect(
+        apply(board, { connect: [{ from: 'c-a', to: 'c-pdf', fromPage: 1 }] }),
+      ).toMatchObject({ ok: false, error: expect.stringContaining('PDF') })
+    })
+
+    it('rejects a page that is not a whole number from 1', () => {
+      const board = boardWith([pdf(), card('c-a', 600, 0)])
+      for (const toPage of [0, 1.5]) {
+        expect(
+          apply(board, { connect: [{ from: 'c-a', to: 'c-pdf', toPage }] }),
+        ).toMatchObject({ ok: false })
+      }
+    })
+
+    it('rejects a page past the end, where the board knows the end', () => {
+      const board = boardWith([pdf(2), card('c-a', 600, 0)])
+      expect(
+        apply(board, { connect: [{ from: 'c-a', to: 'c-pdf', toPage: 3 }] }),
+      ).toMatchObject({ ok: false, error: expect.stringContaining('2 pages') })
+    })
+
+    it('connects two pages of one PDF, but not a page to itself', () => {
+      const board = boardWith([pdf(4)])
+      expect(
+        ok(
+          apply(board, {
+            connect: [{ from: 'c-pdf', to: 'c-pdf', fromPage: 1, toPage: 4 }],
+          }),
+        ).board.edges[0],
+      ).toMatchObject({ fromPage: 1, toPage: 4 })
+      expect(
+        apply(board, {
+          connect: [{ from: 'c-pdf', to: 'c-pdf', fromPage: 2, toPage: 2 }],
+        }),
+      ).toMatchObject({ ok: false })
+    })
+  })
+
+  it('records the cards it groups, taking them from the group they were in', () => {
+    const board = boardWith([
+      {
+        id: 'old',
+        type: 'group',
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 1000,
+        members: ['c-a', 'c-b'],
+        extra: {},
+      },
+      card('c-a', 0, 0),
+      card('c-b', 200, 0),
+    ])
+    const result = ok(apply(board, { group: [{ ids: ['c-a'] }] }))
+    const made = result.board.nodes.find(
+      (n) => n.id === result.createdGroupIds[0],
+    )
+    expect(made?.type === 'group' && made.members).toEqual(['c-a'])
+    const old = result.board.nodes.find((n) => n.id === 'old')
+    expect(old?.type === 'group' && old.members).toEqual(['c-b', made?.id])
+  })
+
+  it('moves a group with its cards, and keeps a size it is given', () => {
+    const board = ok(
+      apply(boardWith([card('c-a', 0, 0)]), { group: [{ ids: ['c-a'] }] }),
+    ).board
+    const id = board.nodes[0].id
+    const frame = board.nodes[0]
+    const moved = ok(
+      apply(board, { update: [{ id, x: frame.x + 500, y: frame.y }] }),
+    ).board
+    expect(moved.nodes.find((n) => n.id === 'c-a')).toMatchObject({
+      x: 500,
+      y: 0,
+    })
+    expect(moved.nodes[0]).toMatchObject({ x: frame.x + 500, w: frame.w })
+    const sized = ok(apply(moved, { update: [{ id, w: 2000 }] })).board
+    expect(sized.nodes[0]).toMatchObject({ w: 2000 })
+    // A card moved in it later moves the frame no smaller than that.
+    const nudged = ok(apply(sized, { update: [{ id: 'c-a', x: 520 }] })).board
+    expect(nudged.nodes[0]).toMatchObject({ w: 2000 })
+  })
+
   it('frames the cards it groups, behind them', () => {
     const board = boardWith([card('c-a', 0, 0), card('c-b', 200, 0)])
     const result = ok(

@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { v4 as uuidv4 } from 'uuid'
 
@@ -28,15 +29,17 @@ import {
   RUNTIME_CAPABILITIES,
   buildCliEnvironmentContext,
   isCliRuntime,
+  isFirstCliTurn,
   syncNativeConversationTitle,
 } from '../../core/cli-runtime'
 import { CLAUDE_EXIT_PLAN_MODE_TOOL } from '../../core/cli-runtime/claude/exitPlanMode'
+import type { ConversationPreferencesStore } from '../../core/conversation/conversationPreferencesStore'
 import type { LiteSkillEntry } from '../../core/skills/liteSkills'
 import type { useChatHistory } from '../../hooks/useChatHistory'
 import type { YoloSettings } from '../../settings/schema/setting.types'
 import type { ChatUserMessage } from '../../types/chat'
-import type { ConversationOverrideSettings } from '../../types/conversation-settings.types'
 import type { CurrentFileViewState, Mentionable } from '../../types/mentionable'
+import type { ChatProject } from '../../types/project.types'
 import type { ReasoningLevel } from '../../types/reasoning'
 import { AcknowledgementModal } from '../modals/AcknowledgementModal'
 
@@ -48,7 +51,6 @@ import {
   prepareCliConversation,
   registerCliConversationProfileId,
   resolveActiveCliConversationSnapshot,
-  resolveCliSessionRefProfileId,
   resolveHermesProfileSwitchAction,
   resolveHermesSessionFallbackUpdate,
   rewriteCliConversationTurn,
@@ -56,14 +58,12 @@ import {
   shouldHydrateSeededCliSession,
 } from './cliChatIntegration'
 import {
-  type CliModePreference,
   type PrePlanCliModeMemory,
   normalizeCliModeForRuntime,
-  patchConversationCliModeOverrides,
   prunePrePlanCliMode,
   readPrePlanCliMode,
-  rememberCliModePreference,
   rememberPrePlanCliMode,
+  resolveCliModePreference,
   resolveCliRuntimePreference,
   setCliRuntimeDefault,
 } from './cliRuntimePreferences'
@@ -90,7 +90,6 @@ export type UseCliRuntimeOrchestrationParams = {
   // 运行时切换相关状态：暂时由 Chat.tsx 透传，待后续 useChatRuntimeSwitch 收拢
   activeRuntimeId: ChatRuntimeId
   initialActiveRuntimeId: ChatRuntimeId
-  initialCliModePreference: CliModePreference
   activeRuntimeIdRef: MutableRefObject<ChatRuntimeId>
   setRequestedRuntimeId: Dispatch<SetStateAction<ChatRuntimeId>>
   lastCliRuntimeIdRef: MutableRefObject<CliRuntimeId>
@@ -100,15 +99,10 @@ export type UseCliRuntimeOrchestrationParams = {
   seededCliSessionRef: CliSessionRef | null | undefined
   seededCliConversationId: string | null | undefined
 
-  // 会话身份 / 每会话覆盖设置：与 Yolo 会话共享，由 Chat.tsx 持有
+  // 会话身份：与 Yolo 会话共享，由 Chat.tsx 持有
   currentConversationId: string
-  conversationOverrides: ConversationOverrideSettings | null
-  setConversationOverrides: Dispatch<
-    SetStateAction<ConversationOverrideSettings | null>
-  >
-  conversationOverridesRef: MutableRefObject<
-    Map<string, ConversationOverrideSettings | null>
-  >
+  /** Owner of every conversation's preferences, CLI modes included. */
+  preferencesStore: ConversationPreferencesStore
 
   // 输入控制器相关回调：步骤 3（useChatInputController）落地前的临时透传
   reasoningLevel: ReasoningLevel
@@ -121,6 +115,8 @@ export type UseCliRuntimeOrchestrationParams = {
   // 当前文件上下文：CLI 消息改写时构建环境上下文使用
   activeFile: TFile | null
   activeViewState: CurrentFileViewState | undefined
+  /** 当前对话所属的项目，告知 CLI；由项目 hook 在之后求出，故经 getter 读 */
+  getConversationProject: () => ChatProject | null
 }
 
 /**
@@ -138,7 +134,6 @@ export function useCliRuntimeOrchestration({
   createOrTouchCliConversation,
   activeRuntimeId,
   initialActiveRuntimeId,
-  initialCliModePreference,
   activeRuntimeIdRef,
   setRequestedRuntimeId,
   lastCliRuntimeIdRef,
@@ -148,9 +143,7 @@ export function useCliRuntimeOrchestration({
   seededCliSessionRef,
   seededCliConversationId,
   currentConversationId,
-  conversationOverrides,
-  setConversationOverrides,
-  conversationOverridesRef,
+  preferencesStore,
   reasoningLevel,
   getLatestInputMessage,
   replaceInputMessage,
@@ -159,6 +152,7 @@ export function useCliRuntimeOrchestration({
   inputDraftRevisionRef,
   activeFile,
   activeViewState,
+  getConversationProject,
 }: UseCliRuntimeOrchestrationParams) {
   const cliPreferenceSettingsRef = useRef(settings)
   useEffect(() => {
@@ -187,17 +181,6 @@ export function useCliRuntimeOrchestration({
     },
     [cliRuntimeScope, getConversationById],
   )
-
-  const [cliChatMode, setCliChatMode] = useState<CliChatMode>(
-    () => initialCliModePreference.mode,
-  )
-  const [cliYoloEnabled, setCliYoloEnabled] = useState<boolean>(
-    () => initialCliModePreference.yoloEnabled,
-  )
-  const cliPermissionProfileRef = useLatestRef({
-    mode: cliChatMode,
-    yoloEnabled: cliChatMode === 'plan' ? false : cliYoloEnabled,
-  })
 
   const [cliConversationController, setCliConversationController] =
     useState<CliConversationController | null>(() => {
@@ -228,6 +211,38 @@ export function useCliRuntimeOrchestration({
     () =>
       seededCliConversationId ?? (cliConversationController ? uuidv4() : null),
   )
+
+  // The CLI mode and trust shown: the shown conversation's choice for the
+  // CLI runtime in play, else the runtime's default. On the native surface
+  // that is the native conversation and the last CLI runtime used.
+  const cliPreferenceConversationId =
+    activeRuntimeId === 'yolo'
+      ? currentConversationId
+      : (cliConversationId ?? currentConversationId)
+  const cliModeRuntimeId: CliRuntimeId =
+    activeRuntimeId === 'yolo' ? lastCliRuntimeIdRef.current : activeRuntimeId
+  const subscribeCliPreferences = useCallback(
+    (listener: () => void) =>
+      preferencesStore.subscribe(cliPreferenceConversationId, listener),
+    [cliPreferenceConversationId, preferencesStore],
+  )
+  const cliConversationPreferences = useSyncExternalStore(
+    subscribeCliPreferences,
+    () => preferencesStore.get(cliPreferenceConversationId),
+  )
+  const { mode: cliChatMode, yoloEnabled: cliYoloEnabled } = useMemo(
+    () =>
+      resolveCliModePreference(
+        settings,
+        cliModeRuntimeId,
+        cliConversationPreferences,
+      ),
+    [cliConversationPreferences, cliModeRuntimeId, settings],
+  )
+  const cliPermissionProfileRef = useLatestRef({
+    mode: cliChatMode,
+    yoloEnabled: cliYoloEnabled,
+  })
   // Which Hermes profile the current conversation is (or will be, once a
   // session binds) tied to. `undefined` means the default profile — the
   // whole feature is designed so a single-profile user never has this
@@ -506,8 +521,6 @@ export function useCliRuntimeOrchestration({
             void createOrTouchCliConversation(
               restoredConversationId,
               fallbackUpdate.cliSession,
-              conversationOverridesRef.current.get(restoredConversationId) ??
-                conversationOverrides,
             ).catch((error: unknown) => {
               console.error(
                 '[YOLO] Failed to persist Hermes fallback session',
@@ -552,7 +565,6 @@ export function useCliRuntimeOrchestration({
     cliConversationController,
     cliOperationCoordinator,
     cliRuntimeScope,
-    conversationOverrides,
     createOrTouchCliConversation,
     seededCliConversationId,
     seededCliSessionRef,
@@ -592,10 +604,6 @@ export function useCliRuntimeOrchestration({
       profileId?: string,
     ): CliConversationController | null => {
       if (!cliRuntimeScope) return null
-      conversationOverridesRef.current.set(
-        activeHistoryConversationId,
-        conversationOverrides,
-      )
       const controller = cliRuntimeScope.createConversationRuntime(
         runtimeId,
         profileId,
@@ -612,18 +620,12 @@ export function useCliRuntimeOrchestration({
         ),
       )
       const nextCliConversationId = uuidv4()
+      preferencesStore.create(nextCliConversationId)
       setCliConversationController(controller)
       setCliConversationId(nextCliConversationId)
-      setConversationOverrides(null)
-      conversationOverridesRef.current.set(nextCliConversationId, null)
       return controller
     },
-    [
-      activeHistoryConversationId,
-      cliModelCatalog,
-      cliRuntimeScope,
-      conversationOverrides,
-    ],
+    [cliModelCatalog, cliRuntimeScope, preferencesStore],
   )
 
   /**
@@ -791,36 +793,24 @@ export function useCliRuntimeOrchestration({
         runtimeId,
         mode,
       )
-      setCliChatMode(mode)
-      setCliYoloEnabled(yoloEnabled)
-      const nextOverrides = patchConversationCliModeOverrides(
-        conversationOverridesRef.current.get(preferenceConversationId) ??
-          conversationOverrides,
-        runtimeId,
-        { mode, yoloEnabled },
-      )
-      setConversationOverrides(nextOverrides)
-      conversationOverridesRef.current.set(
-        preferenceConversationId,
-        nextOverrides,
-      )
-      void updateSettings((current) =>
-        rememberCliModePreference(current, runtimeId, {
+      // The shown mode follows from the store, which also saves it with the
+      // conversation and makes it the default.
+      const applyToStore = () =>
+        preferencesStore.setCliMode(
+          preferenceConversationId,
+          runtimeId,
           mode,
           yoloEnabled,
-        }),
-      ).catch((error: unknown) => {
-        console.error('Failed to persist CLI mode preference', error)
-      })
-      const sessionRef = controller?.getSnapshot().sessionRef
-      if (sessionRef && controller && isCliRuntime(activeRuntimeId)) {
-        void createOrTouchCliConversation(
-          preferenceConversationId,
-          resolveCliSessionRefProfileId(controller, sessionRef),
-          nextOverrides,
-        ).catch((error: unknown) => {
-          console.error('Failed to persist CLI conversation preference', error)
-        })
+        )
+      if (preferencesStore.get(preferenceConversationId)) {
+        applyToStore()
+      } else {
+        void preferencesStore
+          .open(preferenceConversationId)
+          .then(applyToStore)
+          .catch((error: unknown) => {
+            console.error('Failed to save the CLI mode preference', error)
+          })
       }
     },
     [
@@ -830,11 +820,9 @@ export function useCliRuntimeOrchestration({
       cliConversationController,
       cliConversationId,
       cliYoloEnabled,
-      conversationOverrides,
-      createOrTouchCliConversation,
       currentConversationId,
+      preferencesStore,
       t,
-      updateSettings,
     ],
   )
 
@@ -1196,6 +1184,12 @@ export function useCliRuntimeOrchestration({
               runtimeId: activeRuntimeId,
               currentFile: activeFile,
               currentFileViewState: activeViewState,
+              firstTurn: isFirstCliTurn(
+                cliConversationController.getSnapshot().messages,
+                sourceMessage.id,
+              ),
+              project: getConversationProject(),
+              settings,
             })
             rewriteResult = await rewriteCliConversationTurn({
               settings,
@@ -1212,23 +1206,18 @@ export function useCliRuntimeOrchestration({
               },
             })
             if (!isCurrent() || !rewriteResult) return
-            await createOrTouchCliConversation(
-              cliConversationId,
-              {
-                runtimeId: rewriteResult.sessionRef.runtimeId,
-                nativeSessionId: rewriteResult.sessionRef.nativeSessionId,
-                ...(rewriteResult.sessionRef.sessionPathHint
-                  ? {
-                      sessionPathHint: rewriteResult.sessionRef.sessionPathHint,
-                    }
-                  : {}),
-                ...(rewriteResult.sessionRef.profileId
-                  ? { profileId: rewriteResult.sessionRef.profileId }
-                  : {}),
-              },
-              conversationOverridesRef.current.get(cliConversationId) ??
-                conversationOverrides,
-            )
+            await createOrTouchCliConversation(cliConversationId, {
+              runtimeId: rewriteResult.sessionRef.runtimeId,
+              nativeSessionId: rewriteResult.sessionRef.nativeSessionId,
+              ...(rewriteResult.sessionRef.sessionPathHint
+                ? {
+                    sessionPathHint: rewriteResult.sessionRef.sessionPathHint,
+                  }
+                : {}),
+              ...(rewriteResult.sessionRef.profileId
+                ? { profileId: rewriteResult.sessionRef.profileId }
+                : {}),
+            })
             if (rewriteResult.overlayError) {
               console.warn('[YOLO] Failed to save rewritten CLI metadata', {
                 conversationId: cliConversationId,
@@ -1255,13 +1244,13 @@ export function useCliRuntimeOrchestration({
       activeRuntimeId,
       activeFile,
       activeViewState,
+      getConversationProject,
       app,
       cliConversationController,
       cliConversationId,
       cliOperationCoordinator,
       cliRuntimeScope,
       createOrTouchCliConversation,
-      conversationOverrides,
       settings,
       t,
     ],
@@ -1272,9 +1261,7 @@ export function useCliRuntimeOrchestration({
     syncCliConversationTitle,
 
     cliChatMode,
-    setCliChatMode,
     cliYoloEnabled,
-    setCliYoloEnabled,
 
     cliConversationController,
     setCliConversationController,

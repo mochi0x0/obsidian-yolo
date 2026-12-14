@@ -10,32 +10,40 @@
   overflow: visible;
   display: flex;
   flex-direction: column;
-  /* One step firmer than Obsidian's hairline: an uncoloured card is an
-   * opaque white box on a near-white board, and the hairline alone let a
-   * dense board's cards melt into it (a coloured card never had the problem —
-   * its border is its colour). */
-  border: 1px solid var(--background-modifier-border-hover);
-  border-radius: var(--radius-m, 6px);
+  /* A sheet on the desk (root.css): the lighter background on the darker
+   * one and a hairline of the text colour round it — in every theme, and
+   * without a shadow at rest. The board is drawn three ways (its DOM, the
+   * overview's canvas, the GPU scene) and a shadow would have to be drawn
+   * the same in all three; on the DOM's side it was most of what a pan
+   * repainted, every frame, for a lift the hairline already gives. Only a
+   * card being dragged casts one (drag.css). */
+  border: 1px solid var(--yolo-whiteboard-card-border);
+  /* CARD_RADIUS (ui/constants.ts), which the canvas and the GPU scene draw
+   * the same card with; ui/crossLayer.test.ts holds the two together. */
+  border-radius: 10px;
   /* background-color rather than the shorthand: a coloured card adds a wash
    * as a background-image layer on top of it (see .yolo-whiteboard-themed
    * below), and the shorthand would reset that layer. */
-  background-color: var(--background-primary);
-  /* No resting shadow: against the dot grid a card reads as a card from its
-   * opaque fill and border alone, and --shadow-s at card scale is a heavy
-   * halo that turns a dense board into visual noise. box-shadow stays
-   * reserved for the selected/editing/dragging rings below. */
+  background-color: var(--yolo-whiteboard-card-background);
+  /* What the card looks like through its content: its background with
+   * whatever lies over it, as one opaque colour (content.css's fade). */
+  --yolo-whiteboard-card-surface: var(--yolo-whiteboard-card-background);
   /* `paint` would clip to the border box exactly as overflow did, title
    * included; layout and style containment are what the dense-board budget
    * actually wanted. */
   contain: layout style;
+  /* Pointed at, a card says it can be picked up by the cursor alone; one the
+   * board's drawing shows says it through the handle layer's cover
+   * (resize-handles.css). */
   cursor: grab;
 }
 
-/* One accent ring, at one weight, for both states. Editing used to draw a
- * heavier one, which made the band 3px against a 260px card — Obsidian's own
- * 3px sits on a 400px card, so ours read half again as thick at the same
- * apparent card size. A ring is chrome: what matters is its share of the
- * card's width, not its pixel count, exactly as with the dot grid.
+/* One accent ring, at one weight, for both states: the border turns accent
+ * and a 1px ring outside it makes the band 2px — the weight of the sheet
+ * being picked up, against the hairline at rest. A ring is chrome: what
+ * matters is its share of the card's width, not its pixel count, exactly as
+ * with the dot grid, and a heavier one read as a frame drawn round the card
+ * rather than as the card being held.
  *
  * The two states are not told apart by weight because they never were:
  * Obsidian has no separate editing ring either. Editing is already
@@ -49,25 +57,6 @@
 
 .yolo-whiteboard-card.yolo-whiteboard-card-editing {
   cursor: text;
-}
-
-/* The card under the pointer (ui/canvas/interactionController.ts's
- * `setHoveredNode`, the same state that parks the handle layer on it) firms
- * its border one more step: the cheapest possible way of saying "this is a
- * thing you can pick up", and the one Figma, tldraw and Miro all give. A
- * class rather than `:hover`, because the handle layer overhangs the card's
- * border and a pointer on it is still on the card. Not animated: a hover
- * colour is a receipt, and a fade reads as lag. */
-.yolo-whiteboard-card.yolo-whiteboard-card-hovered:not(
-    .yolo-whiteboard-card-selected
-  ):not(.yolo-whiteboard-card-editing) {
-  border-color: var(--background-modifier-border-focus);
-}
-
-.yolo-whiteboard-card.yolo-whiteboard-themed.yolo-whiteboard-card-hovered:not(
-    .yolo-whiteboard-card-selected
-  ):not(.yolo-whiteboard-card-editing) {
-  border-color: var(--yolo-whiteboard-color);
 }
 
 /* A deleted card on its way out (cardRenderer's `playExit`): only its pixels

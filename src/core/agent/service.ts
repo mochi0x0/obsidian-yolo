@@ -65,14 +65,11 @@ import { DEFAULT_BRANCH_ID } from './branch'
 import { CitationRegistry } from './citationRegistry'
 import { NativeAgentRuntime } from './native-runtime'
 import { PromptSourceWatcher } from './promptSourceWatcher'
+import { canDelegateSubagent } from './run-kind'
 import {
   type SubagentParentContext,
   buildSubagentParentContext,
 } from './subagent/parent-context'
-import {
-  type SubagentRuntimeEntry,
-  subagentRuntimeRegistry,
-} from './subagent/runtime-registry'
 import { subagentTaskRegistry } from './subagent/task-registry'
 import type { SubagentTaskRecord } from './subagent/types'
 import { SystemPromptSnapshotStore } from './systemPromptSnapshotStore'
@@ -92,13 +89,13 @@ export type AgentConversationState = {
   messages: ChatMessage[]
   compaction?: ChatConversationCompactionState
   pendingCompactionAnchorMessageId?: string | null
-  anchorMessageId?: string
   errorMessage?: string
   activity?: AgentRunActivity
 }
 
 export type AgentRunActivity = {
-  kind: `module:${string}`
+  /** `subagent` marks a delegated child run, headless like a module's. */
+  kind: `module:${string}` | 'subagent'
   title: string
   detail?: string
 }
@@ -124,8 +121,6 @@ export type AgentConversationStateFeedSubscriber = (
 
 export type AgentConversationRunSummary = {
   conversationId: string
-  /** User message that owns the currently active visual turn. */
-  anchorMessageId?: string
   status: AgentRunStatus
   isRunning: boolean
   /**
@@ -161,7 +156,7 @@ export type AgentConversationRunSummarySubscriber = (
   summaries: Map<string, AgentConversationRunSummary>,
 ) => void
 
-type PendingApprovalRecoveryContext = {
+type LastRunContext = {
   lastRunInput: AgentRuntimeRunInput
   lastLoopConfig: AgentRuntimeLoopConfig
 }
@@ -172,10 +167,12 @@ type ConversationEntry = {
   baseMessages: ChatMessage[]
   persistState: boolean
   /**
-   * Captured when a run finalizes while tool calls still await approval.
-   * Needed because `runEntries` are removed on settle but the UI approves later.
+   * The default branch's last run input and loop config, kept after the run
+   * settles (`runEntries` are removed then) so the turn can carry on without
+   * the view: approving a tool call that still awaits approval, or a
+   * background task result arriving.
    */
-  pendingApprovalRecoveryContext?: PendingApprovalRecoveryContext
+  lastRunContext?: LastRunContext
 }
 
 type AgentRunEntry = {
@@ -240,7 +237,7 @@ function buildSubagentResultMessage(
     usage: result?.usage,
     prompt: result?.prompt ?? record.prompt,
     modelName: result?.modelName,
-    transcript: result?.transcript ?? record.liveTranscript,
+    transcript: result?.transcript,
     delegateAssistantMessageId:
       record.source.type === 'llm_tool_call'
         ? record.source.assistantMessageId
@@ -445,7 +442,6 @@ const getRuntimeSnapshotPublishMode = (
   if (
     previousState.status !== nextState.status ||
     previousState.runId !== nextState.runId ||
-    previousState.anchorMessageId !== nextState.anchorMessageId ||
     previousState.errorMessage !== nextState.errorMessage ||
     previousState.pendingCompactionAnchorMessageId !==
       nextState.pendingCompactionAnchorMessageId ||
@@ -685,6 +681,16 @@ const hasRunningMainToolCall = (messages: ChatMessage[]): boolean => {
   )
 }
 
+const findLastUserMessageId = (messages: ChatMessage[]): string | undefined => {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message.role === 'user') {
+      return message.id
+    }
+  }
+  return undefined
+}
+
 const hasPendingUserInteraction = (messages: ChatMessage[]): boolean => {
   return hasPendingApproval(messages) || hasAwaitingUserInput(messages)
 }
@@ -698,20 +704,8 @@ export const buildAgentConversationRunSummary = (
   const hasRunningToolCall = hasRunningMainToolCall(state.messages)
   const isRuntimeRunning = state.status === 'running'
   const isActive = isRuntimeRunning || isWaitingApproval || hasRunningToolCall
-  let anchorMessageId = state.anchorMessageId
-  if (!anchorMessageId && isActive) {
-    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
-      const message = state.messages[index]
-      if (message.role === 'user') {
-        anchorMessageId = message.id
-        break
-      }
-    }
-  }
-
   return {
     conversationId: state.conversationId,
-    anchorMessageId,
     status: state.status,
     isRunning: isRuntimeRunning && !isWaitingApproval,
     isActive,
@@ -922,10 +916,6 @@ const buildBranchAggregateMessages = ({
   ]
 }
 
-export type PendingBackgroundTaskResultsSubscriber = (
-  conversationId: string,
-) => void
-
 export type EnqueueUserMessageResult =
   | 'enqueued'
   | 'idle'
@@ -995,14 +985,7 @@ export class AgentSessionService {
     string,
     BackgroundTaskEvent[]
   >()
-  private pendingResultsSubscribers =
-    new Set<PendingBackgroundTaskResultsSubscriber>()
   private unsubscribeBackgroundTaskCompleted: (() => void) | null = null
-  // Conversations that have notified subscribers about an auto-run trigger but
-  // whose run hasn't yet flipped `isRunning` to true. Prevents duplicate
-  // auto-runs when multiple background completion events arrive in the gap between
-  // `submitChatMutation.mutate` and `agentService.run` actually starting.
-  private autoRunScheduled = new Set<string>()
   /**
    * Mid-run user messages queued per run key (conversationId+branchId), waiting
    * to be injected at the next `llm_request` boundary by the runtime, or used
@@ -1103,7 +1086,6 @@ export class AgentSessionService {
       }
     }
 
-    this.autoRunScheduled.delete(conversationId)
     this.pendingBackgroundTaskResults.delete(conversationId)
     this.lastPersistedAt.delete(conversationId)
     this.conversationEntries.delete(conversationId)
@@ -1209,16 +1191,6 @@ export class AgentSessionService {
     }
   }
 
-  /** Subscribe to be notified when pending background task results are ready to drain */
-  subscribeToPendingBackgroundTaskResults(
-    fn: PendingBackgroundTaskResultsSubscriber,
-  ): () => void {
-    this.pendingResultsSubscribers.add(fn)
-    return () => {
-      this.pendingResultsSubscribers.delete(fn)
-    }
-  }
-
   startBackgroundTaskResultListener(): void {
     if (this.unsubscribeBackgroundTaskCompleted) return
     this.unsubscribeBackgroundTaskCompleted =
@@ -1238,31 +1210,13 @@ export class AgentSessionService {
       this.compactCompletedBackgroundTaskRecord(event)
       return
     }
-    const isRunning = this.isRunning(conversationId)
-    const autoRunPending = this.autoRunScheduled.has(conversationId)
-
-    if (isRunning || autoRunPending) {
-      const queue = this.pendingBackgroundTaskResults.get(conversationId) ?? []
-      queue.push(event)
-      this.pendingBackgroundTaskResults.set(conversationId, queue)
-    } else {
-      this.autoRunScheduled.add(conversationId)
-      this.appendBackgroundTaskResultEvent(conversationId, event)
-      this.notifyPendingResultsSubscribers(conversationId)
+    const queue = this.pendingBackgroundTaskResults.get(conversationId) ?? []
+    queue.push(event)
+    this.pendingBackgroundTaskResults.set(conversationId, queue)
+    // A running turn takes the results in once its run settles.
+    if (!this.isRunning(conversationId)) {
+      this.deliverPendingBackgroundTaskResults(conversationId)
     }
-  }
-
-  private appendBackgroundTaskResultEvent(
-    conversationId: string,
-    event: BackgroundTaskEvent,
-  ): void {
-    const msg = this.buildBackgroundTaskResultMessage(event)
-    const entry = this.getOrCreateConversationEntry(conversationId)
-    const nextMessages = [...entry.state.messages, msg]
-    entry.baseMessages = nextMessages
-    entry.state = { ...entry.state, messages: nextMessages }
-    this.notifyConversationSubscribers(conversationId)
-    this.compactCompletedBackgroundTaskRecord(event)
   }
 
   private buildBackgroundTaskResultMessage(
@@ -1277,31 +1231,54 @@ export class AgentSessionService {
     }
   }
 
-  drainPendingBackgroundTaskResults(conversationId: string): ChatMessage[] {
+  /**
+   * Append the queued background results and carry the turn on with them, as
+   * the agent would have read them had it still been running. The service
+   * starts that run itself rather than leaving it to the view: the turn must go
+   * on whether or not its conversation is on screen, and `run` publishes the
+   * running state before returning, so no settled frame shows in between.
+   *
+   * The turn is not carried on while a tool call still waits for the user — a
+   * request then would carry that call without a result; answering it
+   * continues the turn with these results in the history.
+   */
+  private deliverPendingBackgroundTaskResults(conversationId: string): void {
     const queue = this.pendingBackgroundTaskResults.get(conversationId)
-    if (!queue || queue.length === 0) return []
-
+    if (!queue || queue.length === 0) return
+    this.pendingBackgroundTaskResults.delete(conversationId)
     queue.sort(
       (a, b) => getBackgroundTaskEventTime(a) - getBackgroundTaskEventTime(b),
     )
-    this.pendingBackgroundTaskResults.delete(conversationId)
-
-    const appended: ChatMessage[] = []
-    for (const event of queue) {
-      appended.push(this.buildBackgroundTaskResultMessage(event))
-    }
 
     const entry = this.getOrCreateConversationEntry(conversationId)
-    const nextMessages = [...entry.state.messages, ...appended]
-    entry.baseMessages = nextMessages
-    entry.state = { ...entry.state, messages: nextMessages }
-    this.notifyConversationSubscribers(conversationId)
+    const messages = [
+      ...entry.state.messages,
+      ...queue.map((event) => this.buildBackgroundTaskResultMessage(event)),
+    ]
+    entry.baseMessages = messages
+    entry.state = { ...entry.state, messages }
 
+    const context = entry.lastRunContext
+    if (context && !hasPendingUserInteraction(messages)) {
+      void this.run({
+        conversationId,
+        loopConfig: context.lastLoopConfig,
+        input: this.buildTurnContinuationInput(context.lastRunInput, messages),
+      }).catch((error: unknown) => {
+        console.error(
+          '[YOLO] continuing the turn with background task results failed',
+          error,
+        )
+      })
+    } else {
+      this.notifyConversationSubscribers(conversationId)
+    }
+
+    // Only after the results are published: the registry still backs the
+    // live card until the result message that replaces it is on screen.
     for (const event of queue) {
       this.compactCompletedBackgroundTaskRecord(event)
     }
-
-    return appended
   }
 
   private compactCompletedBackgroundTaskRecord(
@@ -1309,18 +1286,6 @@ export class AgentSessionService {
   ): void {
     if (event.kind === 'subagent') {
       subagentTaskRegistry.compactCompleted(event.taskId)
-    }
-  }
-
-  hasPendingBackgroundTaskResults(conversationId: string): boolean {
-    return (
-      (this.pendingBackgroundTaskResults.get(conversationId)?.length ?? 0) > 0
-    )
-  }
-
-  private notifyPendingResultsSubscribers(conversationId: string): void {
-    for (const fn of this.pendingResultsSubscribers) {
-      fn(conversationId)
     }
   }
 
@@ -1489,9 +1454,7 @@ export class AgentSessionService {
     conversationId: string,
   ): SubagentParentContext | undefined {
     const recovery =
-      this.conversationEntries.get(
-        conversationId,
-      )?.pendingApprovalRecoveryContext
+      this.conversationEntries.get(conversationId)?.lastRunContext
     if (!recovery) {
       return undefined
     }
@@ -1510,17 +1473,6 @@ export class AgentSessionService {
     toolCallId: string
     allowForConversation?: boolean
   }): Promise<boolean> {
-    // If this toolCallId belongs to a running subagent, route the approval
-    // into that subagent's runtime instead of the parent conversation.
-    const subagentEntry = subagentRuntimeRegistry.findByToolCallId(toolCallId)
-    if (subagentEntry) {
-      return this.approveSubagentToolCall(
-        subagentEntry,
-        toolCallId,
-        allowForConversation,
-      )
-    }
-
     const located = this.findToolCall(conversationId, toolCallId)
     if (!located) {
       return false
@@ -1532,7 +1484,7 @@ export class AgentSessionService {
     }
 
     const conversationEntry = this.getOrCreateConversationEntry(conversationId)
-    const recoveryContext = conversationEntry.pendingApprovalRecoveryContext
+    const recoveryContext = conversationEntry.lastRunContext
     const activeRunInput = located.runEntry?.lastRunInput ?? null
     const activeLoopConfig = located.runEntry?.lastLoopConfig ?? null
     const lastRunInput = activeRunInput ?? recoveryContext?.lastRunInput ?? null
@@ -1541,6 +1493,11 @@ export class AgentSessionService {
     if (!lastRunInput || !lastLoopConfig) {
       return false
     }
+    // Whose approvals this run's calls fall under. A subagent's run names its
+    // parent conversation, so "allow for this chat" covers parent and child
+    // alike — the same scope the tool gateway applies before asking.
+    const approvalScopeId =
+      lastRunInput.toolApprovalConversationId ?? conversationId
 
     if (
       isBlockedTerminalCommandRequest(
@@ -1588,7 +1545,7 @@ export class AgentSessionService {
       } else {
         lastRunInput.mcpManager.allowToolForConversation(
           toolCall.request.name,
-          conversationId,
+          approvalScopeId,
           getToolCallArgumentsObject(toolCall.request.arguments),
           getExtraAllowanceKeysForRequest(toolCall.request),
         )
@@ -1633,15 +1590,14 @@ export class AgentSessionService {
             name: toolCall.request.name,
             args: toolArgs,
             id: toolCall.request.id,
-            conversationId,
+            conversationId: approvalScopeId,
             conversationMessages: runningMessages,
             roundId: toolMessage.id,
             chatModelId: lastRunInput.model.id,
             workspaceScope: lastRunInput.workspaceScope,
-            subagentParentContext: buildSubagentParentContext(
-              lastRunInput,
-              lastLoopConfig,
-            ),
+            subagentParentContext: canDelegateSubagent(lastRunInput.runKind)
+              ? buildSubagentParentContext(lastRunInput, lastLoopConfig)
+              : undefined,
             // This call bypasses `AgentToolGateway` (approval already
             // happened), so it can't read the gateway's live `bashReadOnly`
             // option — read the persisted snapshot instead. See
@@ -1842,141 +1798,23 @@ export class AgentSessionService {
   rejectToolCall({
     conversationId,
     toolCallId,
+    reason = 'The user rejected this tool call.',
   }: {
     conversationId: string
     toolCallId: string
+    /** What the model reads as the call's result. */
+    reason?: string
   }): boolean {
-    const subagentEntry = subagentRuntimeRegistry.findByToolCallId(toolCallId)
-    if (subagentEntry) {
-      return this.rejectSubagentToolCall(subagentEntry, toolCallId)
-    }
-
     return Boolean(
       this.updateToolCallResponse({
         conversationId,
         toolCallId,
         response: {
           status: ToolCallResponseStatus.Rejected,
-          reason: 'The user rejected this tool call.',
+          reason,
         },
       }),
     )
-  }
-
-  /**
-   * Approve a tool call that belongs to a running subagent. Executes the tool
-   * via `mcpManager.callTool` (using the parent conversation as the approval
-   * scope so per-conversation allows persist there), patches the result back
-   * into the subagent's runtime, then resumes the subagent's loop.
-   *
-   * Mirrors the parent-conversation flow in `approveToolCall` but targets the
-   * subagent runtime in `subagentRuntimeRegistry` instead of restarting the
-   * parent run.
-   */
-  private async approveSubagentToolCall(
-    entry: SubagentRuntimeEntry,
-    toolCallId: string,
-    allowForConversation: boolean,
-  ): Promise<boolean> {
-    const located = entry.runtime.findToolCall(toolCallId)
-    if (!located) {
-      return false
-    }
-    if (
-      located.toolCall.response.status !==
-      ToolCallResponseStatus.PendingApproval
-    ) {
-      return false
-    }
-
-    const { request } = located.toolCall
-
-    // Subagents use `DEFAULT_BLOCKED_PREFIXES` (the runtime does not pass a
-    // custom blockedCommandPrefixes through `runner.ts`), so re-check with
-    // the same default here for consistency with the parent path.
-    if (isBlockedTerminalCommandRequest(request, undefined)) {
-      entry.runtime.setToolCallResponse(toolCallId, {
-        status: ToolCallResponseStatus.Error,
-        error:
-          'Terminal command rejected because it matches a blocked command prefix.',
-      })
-      await entry.resumeRun()
-      return true
-    }
-
-    if (allowForConversation) {
-      // Scope the per-conversation allow to the parent conversation so the
-      // user's "allow for this chat" decision applies uniformly to both the
-      // parent and any subagents it dispatches.
-      entry.mcpManager.allowToolForConversation(
-        request.name,
-        entry.parentConversationId,
-        getToolCallArgumentsObject(request.arguments),
-        getExtraAllowanceKeysForRequest(request),
-      )
-    }
-
-    entry.runtime.setToolCallResponse(toolCallId, {
-      status: ToolCallResponseStatus.Running,
-    })
-
-    const toolArgs = getToolCallArgumentsObject(request.arguments)
-    let result: ToolCallResponse
-    try {
-      result = await runWithBackgroundExecution(() =>
-        entry.mcpManager.callTool({
-          name: request.name,
-          args: toolArgs,
-          id: request.id,
-          conversationId: entry.parentConversationId,
-          conversationMessages: entry.runtime.getMessages(),
-          roundId: located.toolMessage.id,
-          // Same snapshot the parent path reads: a subagent inherits the
-          // parent mode's capability grant, so its approved calls must too.
-          capabilityForceEnabled:
-            request.metadata?.executionConstraints?.capabilityForceEnabled,
-        }),
-      )
-    } catch (error) {
-      result = {
-        status: ToolCallResponseStatus.Error,
-        error: formatErrorMessageWithCauses(error),
-      }
-    }
-
-    entry.runtime.setToolCallResponse(toolCallId, result)
-    await entry.resumeRun()
-    return true
-  }
-
-  /**
-   * Reject a subagent tool call. Patches the runtime and wakes the subagent
-   * loop — the model will see a `Rejected` tool result on next continuation
-   * and decide how to proceed (retry differently, give up, etc.).
-   */
-  private rejectSubagentToolCall(
-    entry: SubagentRuntimeEntry,
-    toolCallId: string,
-  ): boolean {
-    const located = entry.runtime.findToolCall(toolCallId)
-    if (!located) {
-      return false
-    }
-    if (
-      located.toolCall.response.status !==
-      ToolCallResponseStatus.PendingApproval
-    ) {
-      return false
-    }
-
-    const patched = entry.runtime.setToolCallResponse(toolCallId, {
-      status: ToolCallResponseStatus.Rejected,
-      reason: 'The user rejected this tool call.',
-    })
-    if (patched) {
-      void entry.resumeRun()
-    }
-    return patched
   }
 
   abortToolCall({
@@ -2088,6 +1926,29 @@ export class AgentSessionService {
           mcpManager.abortToolCall(toolCall.request.id)
         }
       }
+    }
+  }
+
+  /**
+   * Input for a run that carries the turn on from `messages` with the settings
+   * of the run it follows. It drops what only that run's own start meant: its
+   * source (the turn's user message is found again from the history), the
+   * assistant reply it resumed, and its abort signal — stopping goes through
+   * `abortConversation`.
+   */
+  private buildTurnContinuationInput(
+    input: AgentRuntimeRunInput,
+    messages: ChatMessage[],
+    branchId?: string,
+  ): AgentRuntimeRunInput {
+    return {
+      ...input,
+      messages,
+      requestMessages: undefined,
+      sourceUserMessageId: undefined,
+      continueAssistantMessageId: undefined,
+      abortSignal: undefined,
+      branchId,
     }
   }
 
@@ -2214,9 +2075,17 @@ export class AgentSessionService {
       input.messages,
       historyMergeAnchorMessageId,
     )
+    // The user message this run's replies answer. A run that carries the turn
+    // on — woken by a background result, or picking up queued messages —
+    // passes no source, since its history continues from the last message;
+    // its replies still answer the last user message, so they are stamped
+    // with it.
+    const turnUserMessageId =
+      input.sourceUserMessageId ?? findLastUserMessageId(input.messages)
 
     const runtimeInput: AgentRuntimeRunInput = {
       ...input,
+      sourceUserMessageId: turnUserMessageId,
       drainPendingUserMessages: () => {
         const queue = this.pendingUserMessagesByKey.get(runKey)
         if (!queue || queue.length === 0) {
@@ -2231,15 +2100,17 @@ export class AgentSessionService {
         const currentRunEntry = this.runEntriesByKey.get(runKey)
         if (currentRunEntry?.runToken === runToken) {
           currentRunEntry.sourceUserMessageId = sourceUserMessageId
-          currentRunEntry.state = {
-            ...currentRunEntry.state,
-            anchorMessageId: sourceUserMessageId,
-          }
         }
-        // Remove the queued bubble and switch run-summary ownership before the
-        // runtime snapshot materializes the injected messages.
+        // Remove the queued bubble before the runtime snapshot materializes
+        // the injected messages.
         this.recomputeConversationState(conversationId)
-        return { messages: queue, sourceUserMessageId }
+        return {
+          messages: queue.map((message) => ({
+            ...message,
+            deliveredMidTurn: true as const,
+          })),
+          sourceUserMessageId,
+        }
       },
     }
     // Clear the continuation latch now that the new run is actually starting.
@@ -2252,7 +2123,6 @@ export class AgentSessionService {
       messages: [...input.messages],
       compaction: this.normalizeCompaction(input.compaction, input.messages),
       pendingCompactionAnchorMessageId: null,
-      anchorMessageId: historyMergeAnchorMessageId,
       activity,
     }
     this.recomputeConversationState(conversationId)
@@ -2417,17 +2287,12 @@ export class AgentSessionService {
       void this.run({
         conversationId,
         loopConfig: lastLoopConfig,
-        input: {
-          ...lastRunInput,
-          messages: baselineMessages,
-          requestMessages: baselineMessages,
-          // The injected user messages become the new "anchor" of this run;
-          // drop the prior sourceUserMessageId so the runtime treats this as a
-          // fresh top-level turn rather than a branch continuation.
-          sourceUserMessageId: undefined,
+        // The drained user messages become the source of this run's replies.
+        input: this.buildTurnContinuationInput(
+          lastRunInput,
+          baselineMessages,
           branchId,
-          abortSignal: undefined,
-        },
+        ),
       }).catch((error: unknown) => {
         console.error(
           '[YOLO] after-run continuation for queued user messages failed',
@@ -2490,7 +2355,6 @@ export class AgentSessionService {
           status: 'aborted',
           pendingCompactionAnchorMessageId: null,
         }
-        this.syncPendingApprovalRecoveryContext(conversationId, nextMessages)
         this.notifyConversationSubscribers(conversationId)
       }
     }
@@ -2647,7 +2511,6 @@ export class AgentSessionService {
         aggregateMessages,
       ),
       pendingCompactionAnchorMessageId,
-      anchorMessageId: runEntries.at(-1)?.state.anchorMessageId,
       errorMessage: runEntries.find((entry) => entry.state.errorMessage)?.state
         .errorMessage,
       activity: runEntries.at(-1)?.state.activity,
@@ -2664,7 +2527,6 @@ export class AgentSessionService {
 
     const conversationEntry = this.conversationEntries.get(conversationId)
     if (!conversationEntry) {
-      this.autoRunScheduled.delete(conversationId)
       this.pendingBackgroundTaskResults.delete(conversationId)
       return
     }
@@ -2673,34 +2535,29 @@ export class AgentSessionService {
       const defaultBranchEntry =
         runEntries.find((entry) => entry.branchId === DEFAULT_BRANCH_ID) ??
         runEntries[0]
-      if (
-        defaultBranchEntry &&
-        hasPendingApproval(defaultBranchEntry.state.messages) &&
-        defaultBranchEntry.lastRunInput &&
-        defaultBranchEntry.lastLoopConfig
-      ) {
-        conversationEntry.pendingApprovalRecoveryContext = {
-          lastRunInput: defaultBranchEntry.lastRunInput,
-          lastLoopConfig: defaultBranchEntry.lastLoopConfig,
-        }
-      }
+      // Kept even when the user stopped the run: stopping ends what the agent
+      // is doing now, not the background work it started, whose results still
+      // wake it.
+      conversationEntry.lastRunContext =
+        defaultBranchEntry.lastRunInput && defaultBranchEntry.lastLoopConfig
+          ? {
+              lastRunInput: defaultBranchEntry.lastRunInput,
+              lastLoopConfig: defaultBranchEntry.lastLoopConfig,
+            }
+          : undefined
       runEntries.forEach((entry) => {
         this.runEntriesByKey.delete(getRunKey(conversationId, entry.branchId))
       })
     }
-    this.notifyConversationSubscribers(conversationId)
 
-    // Run has finalized — release the auto-run latch so a fresh idle event
-    // (or drained queue) can schedule the next auto-run.
-    this.autoRunScheduled.delete(conversationId)
-
-    // Drain pending background task results after run completes
-    const drainedBackground =
-      this.drainPendingBackgroundTaskResults(conversationId)
-    if (drainedBackground.length > 0) {
-      this.autoRunScheduled.add(conversationId)
-      this.notifyPendingResultsSubscribers(conversationId)
+    // Results that arrived while the turn was running carry it on now; that
+    // run publishes the turn as still going, so the settled state is never
+    // shown in between.
+    if (this.pendingBackgroundTaskResults.has(conversationId)) {
+      this.deliverPendingBackgroundTaskResults(conversationId)
+      return
     }
+    this.notifyConversationSubscribers(conversationId)
   }
 
   private notifyConversationSubscribers(
@@ -2910,7 +2767,6 @@ export class AgentSessionService {
       pendingCompactionAnchorMessageId:
         state.pendingCompactionAnchorMessageId ?? null,
       errorMessage: state.errorMessage,
-      anchorMessageId: state.anchorMessageId,
       activity: state.activity,
     }
   }
@@ -2993,19 +2849,6 @@ export class AgentSessionService {
     this.persistTimers.set(state.conversationId, timer)
   }
 
-  private syncPendingApprovalRecoveryContext(
-    conversationId: string,
-    messages: ChatMessage[],
-  ): void {
-    if (hasPendingApproval(messages)) {
-      return
-    }
-    const entry = this.conversationEntries.get(conversationId)
-    if (entry) {
-      entry.pendingApprovalRecoveryContext = undefined
-    }
-  }
-
   private updateToolCallResponse({
     conversationId,
     toolCallId,
@@ -3045,7 +2888,6 @@ export class AgentSessionService {
         ...conversationEntry.state,
         messages: updatedMessages,
       }
-      this.syncPendingApprovalRecoveryContext(conversationId, updatedMessages)
     }
 
     this.recomputeConversationState(conversationId)

@@ -122,9 +122,20 @@ export type PdfReaderOptions = Readonly<{
   drawQueue?: PdfDrawQueue
   /** Where this reader stands in `drawQueue`: lower goes first. */
   drawPriority?: () => number
-  /** A small picture of a page (../pictures/pdfPages.ts), shown until the page's
-   * own is drawn; null when there is none yet. */
-  placeholder?: (page: number) => ImageBitmap | null
+  /** A picture of a page shown until the page's own is drawn — its small
+   * one (../pictures/pdfPages.ts), or a sharp one another reader of the same
+   * page handed over (`copyPicture`); null when there is none yet. */
+  placeholder?: (page: number) => PagePicture | null
+  /** Called once, the first time the reader shows something in place of
+   * the file: every page in view a picture, its own or a stand-in — or why
+   * it has none, when the file would not open. Until then it is blank paper
+   * or a loading line, which whatever was drawn where it is may stand in
+   * for (`shown`). */
+  onShown?: () => void
+  /** Called once, the first time every page in view shows its own picture
+   * in full — no stand-in, no fade still running: whatever was laid over
+   * the reader until it could show itself may go. */
+  onDrawn?: () => void
   /** Called when the reading position changes — by scrolling, a page jump,
    * a search hit, or a relayout that moved the column under it. Not called
    * for a `setPosition`. */
@@ -221,6 +232,9 @@ const KEEP_OVERSCAN_VIEWPORTS = 2
 /** Draws one reader may have running at once. The engine renders on the main
  * thread in slices; more than two at a time only interleaves them. */
 const MAX_DRAWS_IN_FLIGHT = 2
+
+/** What a page can be shown with before its own picture is drawn. */
+export type PagePicture = ImageBitmap | HTMLCanvasElement
 
 const READER_CLASS = 'yolo-whiteboard-pdf-reader'
 const SCROLLER_CLASS = 'yolo-whiteboard-pdf-scroller'
@@ -419,6 +433,10 @@ export class PdfReader {
   private drawsInFlight = 0
   private failed = false
   private destroyed = false
+  /** `onShown` has been called. */
+  private shownReported = false
+  /** `onDrawn` has been called. */
+  private drawnReported = false
 
   private readonly store: AnnotationStore | null
   private unsubscribeAnnotations: (() => void) | null = null
@@ -426,11 +444,13 @@ export class PdfReader {
   private areaMode = false
   private areaDraft: AreaDraft | null = null
   private pendingArea: PendingArea | null = null
-  /** A link's selection waiting for its page's text layer (`revealLocation`). */
-  private pendingReveal: Readonly<{
-    page: number
-    selection: SelectionTuple
-  }> | null = null
+  /** What is to be marked once its page can show it: a link's selection,
+   * waiting for the page's text layer (`revealLocation`), or a passage's
+   * quads, waiting only for the page (`revealPassage`). */
+  private pendingReveal: Readonly<
+    | { page: number; selection: SelectionTuple }
+    | { page: number; quadPoints: readonly number[] }
+  > | null = null
   private press: Press | null = null
   /** A selection was reported and has not been reported gone. */
   private selectionReported = false
@@ -548,7 +568,7 @@ export class PdfReader {
     // paper, or a loading line, until it did.
     if (this.sheet !== null) {
       this.rebuildSlots(1)
-      this.paintSheetPlaceholder()
+      this.paintPlaceholdersInView()
     } else {
       this.showStatus(options.t('pdf.loading'))
     }
@@ -706,7 +726,7 @@ export class PdfReader {
     if (visible) {
       // Now, not on the pass scheduled below: that runs a frame after the
       // one the card comes back in.
-      this.paintSheetPlaceholder()
+      this.paintPlaceholdersInView()
       this.schedule()
       return
     }
@@ -801,6 +821,34 @@ export class PdfReader {
     return marks
       ? Array.from(marks.querySelectorAll<HTMLElement>(`.${NOTE_CLASS}`))
       : []
+  }
+
+  /** Whether the reader has shown something in place of the file
+   * (`onShown`). */
+  get shown(): boolean {
+    return this.shownReported
+  }
+
+  /** Whether every page in view has shown its own picture (`onDrawn`). */
+  get drawn(): boolean {
+    return this.drawnReported
+  }
+
+  /** A copy of the picture `page` is drawn with, at the density it was
+   * drawn at — for another reader of the page to show until it has drawn
+   * its own (`placeholder`) — or null when the page has no picture of its
+   * own here. */
+  copyPicture(page: number): HTMLCanvasElement | null {
+    const slot = this.slots.find((candidate) => candidate.number === page)
+    const source = slot?.canvas
+    if (!slot || !source || slot.drawnRatio === 0 || source.width === 0) {
+      return null
+    }
+    const copy = this.rootEl.ownerDocument.createElement('canvas')
+    copy.width = source.width
+    copy.height = source.height
+    copy.getContext('2d')?.drawImage(source, 0, 0)
+    return copy
   }
 
   /** A copy of the page picture under `rect` (client pixels), no wider than
@@ -925,6 +973,20 @@ export class PdfReader {
   }
 
   /**
+   * Goes to a passage an edge end reaches (`quadPoints` on `page`, as a
+   * highlight's), marked for a moment. Placed by the page's geometry rather
+   * than its text, so a framed area of a scanned page is gone to as a
+   * passage of text is.
+   */
+  revealPassage(page: number, quadPoints: readonly number[]): void {
+    if (this.destroyed) return
+    if (this.sheet !== null && Math.floor(page) !== this.sheet) return
+    if (this.sheet === null) this.goToPage(page)
+    this.pendingReveal = { page, quadPoints }
+    this.finishReveal()
+  }
+
+  /**
    * Where a passage on one of this reader's pages is (`quadPoints` in PDF
    * user space, as a highlight's), measured down from the reader's top edge
    * in its layout pixels — on screen, or scrolled past its top or bottom.
@@ -1037,10 +1099,11 @@ export class PdfReader {
   /**
    * Where a passage's first and last characters are on screen — the start
    * of its first line and the end of its last — for the handles that move
-   * them; null while its page is not drawn.
+   * them; null while its page is not drawn, and for a passage without the
+   * text-layer tuple `adjustPassage` moves an end by (a framed area).
    */
   passageEnds(anchor: EdgeAnchor): PassageEnds | null {
-    if (anchor.kind !== 'pdf') return null
+    if (anchor.kind !== 'pdf' || !anchor.selection) return null
     const slot = this.slotFor(anchor.page)
     if (!slot?.frame) return null
     const boxes = quadBoxes(anchor.quadPoints, slot.frame)
@@ -1357,6 +1420,7 @@ export class PdfReader {
       this.options.t('pdf.openFailed'),
       error instanceof Error ? error.message : String(error),
     )
+    this.reportShown()
   }
 
   /**
@@ -1607,6 +1671,62 @@ export class PdfReader {
     // that is pending (a page loading, a draw running) schedules the next pass
     // itself when it lands.
     if (deferred) this.schedule()
+    this.reportProgress()
+  }
+
+  /**
+   * Calls `onShown` once every page in view shows a picture, and `onDrawn`
+   * once each shows its own, its fade over what stood in for it over. Asked
+   * after every pass, when a sheet's thumbnail is painted and when a fade
+   * ends — the moments either can become true.
+   */
+  private reportProgress(): void {
+    if (
+      !this.shownReported &&
+      this.everyPageInView((slot) => slot.placeholder || slot.drawnRatio !== 0)
+    ) {
+      this.reportShown()
+    }
+    if (
+      !this.drawnReported &&
+      this.options.onDrawn &&
+      this.everyPageInView((slot) => slot.drawnRatio !== 0 && !slot.fadingOut)
+    ) {
+      this.drawnReported = true
+      this.options.onDrawn()
+    }
+  }
+
+  private reportShown(): void {
+    if (this.shownReported) return
+    this.shownReported = true
+    this.options.onShown?.()
+  }
+
+  /** Whether `test` holds for every page in view. A sheet's one page is the
+   * whole of it, laid out or not; a column's are known once it is laid out
+   * and has a size. */
+  private everyPageInView(test: (slot: Slot) => boolean): boolean {
+    const inView = this.pagesInView()
+    if (!inView) return false
+    for (let index = inView.first; index <= inView.last; index += 1) {
+      const slot = this.slots[index]
+      if (!slot || !test(slot)) return false
+    }
+    return true
+  }
+
+  /** The slots in view, where the reader knows them: a sheet's one page
+   * always, laid out or not; a column's once it is laid out, has a size and
+   * is scrolled where it is meant to be. */
+  private pagesInView(): Readonly<{ first: number; last: number }> | null {
+    if (this.sheet !== null) {
+      return this.slots.length > 0 ? { first: 0, last: 0 } : null
+    }
+    const layout = this.layout
+    const height = this.scrollerSize?.height ?? 0
+    if (!layout || !(height > 0) || this.pendingPosition !== null) return null
+    return pagesInBand(layout, this.scrollerEl.scrollTop, height, 0)
   }
 
   private mayStartWork(): boolean {
@@ -1718,17 +1838,23 @@ export class PdfReader {
 
   /** A thumbnail this reader may be waiting for has been made. */
   placeholderReady(): void {
-    this.paintSheetPlaceholder()
+    this.paintPlaceholdersInView()
     this.schedule()
   }
 
-  /** A sheet's thumbnail, painted at once: its page is laid out by the
-   * card alone (see the constructor), so it need not wait for a pass —
-   * which does nothing before the file is open. */
-  private paintSheetPlaceholder(): void {
-    if (this.sheet === null || !this.visible) return
-    const slot = this.slots[0]
-    if (slot) this.paintPlaceholder(slot)
+  /** The thumbnails of the pages in view, painted at once rather than on
+   * the next pass, which runs a frame after the one the reader is shown in —
+   * and, for a sheet, whose page is laid out by the card alone (see the
+   * constructor), does nothing before the file is open. */
+  private paintPlaceholdersInView(): void {
+    if (!this.visible) return
+    const inView = this.pagesInView()
+    if (!inView) return
+    for (let index = inView.first; index <= inView.last; index += 1) {
+      const slot = this.slots[index]
+      if (slot) this.paintPlaceholder(slot)
+    }
+    this.reportProgress()
   }
 
   /**
@@ -1806,7 +1932,9 @@ export class PdfReader {
     slot.fadingOut = old
     canvas.classList.add(CANVAS_FADE_IN_CLASS)
     const end = () => {
-      if (slot.canvas === canvas) this.endFade(slot)
+      if (slot.canvas !== canvas) return
+      this.endFade(slot)
+      this.reportProgress()
     }
     canvas.addEventListener('animationend', end, { once: true })
     canvas.addEventListener('animationcancel', end, { once: true })
@@ -1914,14 +2042,20 @@ export class PdfReader {
       this.goToPage(pageIndex + 1)
       return
     }
+    const rect = range.getBoundingClientRect()
+    this.scrollIntoReading(rect.top, rect.bottom)
+  }
+
+  /** Scrolls a span of the pages, given by its client top and bottom, to a
+   * third of the way down — unless it is well in view already. */
+  private scrollIntoReading(clientTop: number, clientBottom: number): void {
     const scroller = this.scrollerEl
     const box = scroller.getBoundingClientRect()
-    const rect = range.getBoundingClientRect()
     const height = scroller.clientHeight
     if (!(box.height > 0) || !(height > 0)) return
     const factor = height / box.height
-    const top = (rect.top - box.top) * factor
-    const bottom = (rect.bottom - box.top) * factor
+    const top = (clientTop - box.top) * factor
+    const bottom = (clientBottom - box.top) * factor
     if (top >= height * 0.1 && bottom <= height * 0.9) return
     const room = scroller.scrollHeight - height
     this.pendingPosition = null
@@ -1934,6 +2068,20 @@ export class PdfReader {
   private finishReveal(): void {
     const reveal = this.pendingReveal
     if (!reveal) return
+    if ('quadPoints' in reveal) {
+      const slot = this.slotFor(reveal.page)
+      if (!slot?.frame) return
+      this.pendingReveal = null
+      const boxes = quadBoxes(reveal.quadPoints, slot.frame)
+      if (boxes.length === 0) return
+      const rect = slot.el.getBoundingClientRect()
+      this.scrollIntoReading(
+        rect.top + Math.min(...boxes.map((box) => box.top)) * rect.height,
+        rect.top + Math.max(...boxes.map((box) => box.bottom)) * rect.height,
+      )
+      this.flash(slot, boxes)
+      return
+    }
     const slot = this.slotFor(reveal.page)
     const layer = slot?.textLayer
     if (!slot || !layer || !slot.frame) return
@@ -1982,6 +2130,7 @@ export class PdfReader {
     this.renderMarks(slot)
     this.renderPassageMarks(slot)
     this.options.onPassagesMove?.()
+    if (this.pendingReveal?.page === slot.number) this.finishReveal()
   }
 
   /** Marks again the passages edges reach (`getPassageMarks`): an edge

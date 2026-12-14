@@ -7,6 +7,7 @@ import {
 } from '../../types/chat'
 import { ChatModel } from '../../types/chat-model.types'
 import type { NativeToolPolicy } from '../../types/llm/request'
+import type { ChatProject } from '../../types/project.types'
 import type { ProviderSessionAccessor } from '../../types/provider-session.types'
 import { LLMProvider, LLMProviderApiType } from '../../types/provider.types'
 import { ReasoningLevel } from '../../types/reasoning'
@@ -20,6 +21,7 @@ import type { ChatModeCapabilityOverrides } from '../tools/types'
 
 import type { ChatContextPolicy } from './chat-runtime-profiles'
 import type { AutoContextCompactionInput } from './compaction'
+import type { AgentRunKind } from './run-kind'
 import type { RuntimeMode } from './runtime-mode-prompt'
 
 export type AgentRuntimeSnapshot = {
@@ -140,18 +142,25 @@ export type AgentRuntimeRunInput = {
    * behavior.
    */
   contextPolicy?: ChatContextPolicy
-  geminiTools?: {
-    useWebSearch?: boolean
-    useUrlContext?: boolean
-  }
+  /**
+   * The project the conversation belongs to, fixed when the turn starts —
+   * the same value `workspaceScope` was derived from, so the system prompt
+   * and the tool gates always describe one project. It travels with the run
+   * (continuations included) instead of being read from the view, which may
+   * show another conversation by then.
+   */
+  project?: ChatProject | null
   /**
    * Session handle for a provider that keeps a native session of its own (see
    * `LLMOptions.session`). Absent for every stateless provider and for runs
    * with no conversation record behind them.
    */
   session?: ProviderSessionAccessor
-  /** See `LLMOptions.nativeToolPolicy`. */
-  nativeToolPolicy?: NativeToolPolicy
+  /**
+   * See `LLMOptions.nativeToolPolicy`. Read for each request, so it follows
+   * the trust profile the same way `isToolApprovalBypassed` does.
+   */
+  nativeToolPolicy?: () => NativeToolPolicy
   /** Forced compaction threshold; absent turns it off for this run. */
   autoContextCompaction?: AutoContextCompactionInput
   /**
@@ -162,17 +171,25 @@ export type AgentRuntimeRunInput = {
    * Returning null is a no-op.
    */
   drainPendingUserMessages?: () => AgentPendingUserMessageDrain | null
-  /** Isolated subagent runs: replace the normal system prompt assembly. */
-  systemPromptOverride?: string
+  /**
+   * What kind of run this is, declared by its starter. Decides whether the
+   * host assembles the system prompt or uses the caller's, and which tools the
+   * run may never call. See `AgentRunKind`.
+   */
+  runKind: AgentRunKind
   /** Conversation whose approval state should be used for tool auto-execution. */
   toolApprovalConversationId?: string
   /** Terminal command prefixes rejected before execution or approval. */
   blockedCommandPrefixes?: string[]
   /**
-   * When true, auto-execute all allowed tools without per-tool approval.
-   * Dangerous command prefix blocklist and global tool enable gates still apply.
+   * Whether allowed tools run without per-tool approval (YOLO). Asked at
+   * every approval decision rather than fixed when the run starts: the user
+   * can turn YOLO off while a turn, a subagent it started, or a turn woken by
+   * a background result is running, and the next tool call must ask. The
+   * dangerous command prefix blocklist and global tool gates still apply.
+   * Absent means every call is approved as usual.
    */
-  bypassToolApproval?: boolean
+  isToolApprovalBypassed?: () => boolean
   /**
    * When true, the bash tool for this entire run is the structurally
    * read-only variant: mkdir/mv/rm/rmdir are unavailable (command not found)

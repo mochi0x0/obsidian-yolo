@@ -77,7 +77,7 @@
 .yolo-settings-header {
   color: var(--text-normal);
   font-size: var(--h1-size);
-  line-height: var(--line-height-tight);
+  line-height: var(--yolo-leading-ui);
   font-weight: var(--h1-weight);
   margin: var(--size-4-2) 0;
 }
@@ -98,15 +98,15 @@
 .yolo-settings-sub-header {
   color: var(--text-normal);
   font-size: var(--h4-size);
-  line-height: var(--line-height-tight);
+  line-height: var(--yolo-leading-ui);
   font-weight: var(--h4-weight);
   margin: var(--size-4-3) 0;
 }
 
 .yolo-settings-desc {
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
-  line-height: var(--line-height-tight);
+  font-size: var(--yolo-font-ui);
+  line-height: var(--yolo-leading-ui);
   margin: var(--size-4-1) 0;
 }
 
@@ -129,7 +129,7 @@
   margin-top: var(--size-4-2);
   padding: 8px 0;
   color: var(--text-muted);
-  font-size: 0.9em;
+  font-size: var(--yolo-font-meta);
 }
 
 .yolo-settings-advanced-toggle-icon {
@@ -147,7 +147,7 @@
   color: var(--color-red);
   content: '*';
   display: inline-block;
-  font-size: var(--font-ui-medium);
+  font-size: var(--yolo-font-title);
   font-weight: var(--font-bold);
   margin-left: var(--size-4-1);
 }
@@ -166,7 +166,7 @@
 
 .yolo-setting-size-badge {
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
   font-weight: var(--font-normal);
   line-height: 1;
 }
@@ -197,15 +197,15 @@
     var(--background-primary)
   );
   color: var(--text-error);
-  font-size: var(--font-ui-smaller);
+  font-size: var(--yolo-font-meta);
   font-weight: var(--font-medium);
-  line-height: 1.35;
+  line-height: var(--yolo-leading-ui-multiline);
 }
 
 .yolo-settings-loading {
   padding: var(--size-4-6) var(--size-4-4);
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
 }
 
 .yolo-module-settings-block:not(:first-child) {
@@ -231,7 +231,7 @@ select.yolo-module-settings-select {
 .yolo-module-settings-error {
   margin-top: var(--size-4-2);
   color: var(--text-error);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
 }
 
 /* Settings: Embedding DB Manage */
@@ -256,19 +256,19 @@ select.yolo-module-settings-select {
 
 .yolo-settings-embedding-db-manage-kb-name {
   color: var(--text-normal);
-  font-size: var(--font-ui-medium);
+  font-size: var(--yolo-font-title);
   font-weight: var(--font-semibold);
 }
 
 .yolo-settings-embedding-db-manage-empty {
   padding: var(--size-4-2) 0;
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
 }
 
 .yolo-settings-embedding-db-manage-last-updated {
   color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
+  font-size: var(--yolo-font-meta);
 }
 
 .yolo-settings-embedding-db-manage-header {
@@ -276,7 +276,7 @@ select.yolo-module-settings-select {
   align-items: center;
   justify-content: end;
   gap: var(--size-4-1);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
   margin-bottom: var(--size-4-2);
 }
 
@@ -577,7 +577,7 @@ select.yolo-module-settings-select {
 .yolo-settings-table-api-key {
   cursor: pointer;
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
 }
 
 .yolo-settings-table-api-key:hover {
@@ -607,7 +607,7 @@ select.yolo-module-settings-select {
   overflow-y: auto;
   user-select: text;
   cursor: text;
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
 }
 
 .yolo-error-modal-buttons {
@@ -665,7 +665,7 @@ select.yolo-module-settings-select {
   margin-left: var(--yolo-assistant-metadata-line-offset);
   padding: 0 0 var(--size-4-2)
     calc(var(--size-4-2) + var(--yolo-assistant-metadata-dot-gap));
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
   border-left: 1px solid
     color-mix(in srgb, var(--background-modifier-border) 80%, transparent);
 }
@@ -691,8 +691,8 @@ select.yolo-module-settings-select {
       var(--yolo-assistant-metadata-dot-gap)
   );
   color: color-mix(in srgb, var(--text-faint) 72%, var(--text-muted));
-  font-size: var(--font-ui-smaller);
-  line-height: 1.4;
+  font-size: var(--yolo-font-meta);
+  line-height: var(--yolo-leading-ui-multiline);
   opacity: 0;
   transform: translateY(-4px);
   transition:
@@ -774,8 +774,8 @@ select.yolo-module-settings-select {
   width: 100%;
   height: 24px;
   min-height: 24px;
-  font-size: 0.85rem;
-  line-height: 1.5;
+  font-size: var(--yolo-font-ui);
+  line-height: var(--yolo-leading-ui-multiline);
   color: var(--text-muted);
   background: transparent !important;
   background-color: transparent !important;
@@ -827,7 +827,7 @@ select.yolo-module-settings-select {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  line-height: 1.35;
+  line-height: var(--yolo-leading-ui-multiline);
   color: color-mix(in srgb, var(--text-muted) 92%, var(--text-normal));
   transition:
     opacity var(--yolo-anim-duration-exit) ease,
@@ -910,15 +910,18 @@ select.yolo-module-settings-select {
 .yolo-markdown-rendered {
   &.markdown-rendered {
     --render-scale: 1;
-    font-size: calc(var(--render-scale) * 1rem);
-    line-height: 1.5;
+    /* 基准是阅读正文 token（跟随 Obsidian 字体大小，见 tokens/typography.css）：
+     * base 是对话回复正文，sm / xs 是工具输出、引用块、思考过程这类次要内容 */
+    --yolo-render-base: var(--yolo-font-reading, 1rem);
+    font-size: calc(var(--render-scale) * var(--yolo-render-base));
+    line-height: var(--yolo-leading-ui-multiline);
 
     &.yolo-scale-xs {
-      --render-scale: 0.8;
+      --render-scale: 0.85;
     }
 
     &.yolo-scale-sm {
-      --render-scale: 0.85;
+      --render-scale: 0.9;
     }
 
     &.yolo-scale-base {
@@ -926,9 +929,9 @@ select.yolo-module-settings-select {
     }
 
     /* override default variables */
-    --p-spacing: calc(var(--render-scale) * 1rem);
+    --p-spacing: calc(var(--render-scale) * var(--yolo-render-base));
     --heading-spacing: calc(var(--p-spacing) * 1.75);
-    --checkbox-size: calc(var(--render-scale) * 1rem);
+    --checkbox-size: calc(var(--render-scale) * var(--yolo-render-base));
     --checkbox-radius: calc(var(--render-scale) * var(--radius-s));
     --icon-size: calc(var(--render-scale) * var(--icon-m));
 
@@ -936,12 +939,14 @@ select.yolo-module-settings-select {
     --list-indent: 1.5em;
 
     blockquote {
-      padding-inline-start: calc(var(--render-scale) * 1.5rem);
+      padding-inline-start: calc(
+        var(--render-scale) * 1.5 * var(--yolo-render-base)
+      );
     }
 
     pre {
-      padding: calc(var(--render-scale) * 0.75rem)
-        calc(var(--render-scale) * 1rem);
+      padding: calc(var(--render-scale) * 0.75 * var(--yolo-render-base))
+        calc(var(--render-scale) * var(--yolo-render-base));
     }
 
     :not(pre) > code {
@@ -949,25 +954,26 @@ select.yolo-module-settings-select {
     }
 
     hr {
-      margin: calc(var(--render-scale) * 2rem) 0;
+      margin: calc(var(--render-scale) * 2 * var(--yolo-render-base)) 0;
     }
 
     th,
     td {
-      font-size: calc(var(--render-scale) * 1rem);
-      padding: calc(var(--render-scale) * 0.25rem)
-        calc(var(--render-scale) * 0.5rem);
+      font-size: calc(var(--render-scale) * var(--yolo-render-base));
+      padding: calc(var(--render-scale) * 0.25 * var(--yolo-render-base))
+        calc(var(--render-scale) * 0.5 * var(--yolo-render-base));
     }
 
     .callout {
-      padding: calc(var(--render-scale) * 0.75rem)
-        calc(var(--render-scale) * 0.75rem) calc(var(--render-scale) * 0.75rem)
-        calc(var(--render-scale) * 1.5rem);
+      padding: calc(var(--render-scale) * 0.75 * var(--yolo-render-base))
+        calc(var(--render-scale) * 0.75 * var(--yolo-render-base))
+        calc(var(--render-scale) * 0.75 * var(--yolo-render-base))
+        calc(var(--render-scale) * 1.5 * var(--yolo-render-base));
     }
 
     .callout-icon {
-      height: calc(var(--render-scale) * 1rem);
-      width: calc(var(--render-scale) * 1rem);
+      height: calc(var(--render-scale) * var(--yolo-render-base));
+      width: calc(var(--render-scale) * var(--yolo-render-base));
     }
 
     .math {
@@ -1034,7 +1040,7 @@ select.yolo-module-settings-select {
 .yolo-reference-raw-text {
   margin: 0;
   padding: var(--size-4-2);
-  font-size: var(--font-ui-small);
+  font-size: var(--yolo-font-ui);
   font-family: inherit;
   white-space: pre-wrap;
   background-color: var(--code-background);
@@ -1069,7 +1075,7 @@ select.yolo-module-settings-select {
 
 .yolo-text-faint-small {
   color: var(--text-faint);
-  font-size: 12px;
+  font-size: var(--yolo-font-meta);
 }
 
 /* Simple flex helpers */

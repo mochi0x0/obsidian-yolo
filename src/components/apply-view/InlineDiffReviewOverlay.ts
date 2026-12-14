@@ -9,6 +9,7 @@ import {
   Decoration,
   DecorationSet,
   EditorView,
+  ViewPlugin,
   ViewUpdate,
   WidgetType,
 } from '@codemirror/view'
@@ -29,7 +30,11 @@ import {
 } from '../../features/editor/diff-review/review-model'
 import type YoloPlugin from '../../main'
 import type { ApplyViewState } from '../../types/apply-view.types'
-import { getNodeDocument, getNodeWindow } from '../../utils/dom/window-context'
+import {
+  getNodeDocument,
+  getNodeWindow,
+  isInstanceOf,
+} from '../../utils/dom/window-context'
 
 import type { ApplyViewActions } from './types'
 
@@ -137,7 +142,7 @@ function getWidgetTextOffset(root: HTMLElement, event: MouseEvent): number {
   if (!caret || !root.contains(caret.startContainer)) return 0
 
   const line = (
-    caret.startContainer instanceof Element
+    isInstanceOf(caret.startContainer, Element)
       ? caret.startContainer.closest('.yolo-inline-review-line')
       : caret.startContainer.parentElement?.closest('.yolo-inline-review-line')
   ) as HTMLElement | null | undefined
@@ -342,6 +347,12 @@ export class InlineDiffReviewOverlay {
           EditorView.updateListener.of((update) =>
             this.handleViewUpdate(update),
           ),
+          // Destroyed when the editor goes away or its state is replaced —
+          // the pane closing, or another note loading into it. Our own close
+          // settles first, so only a lost host gets past the guard.
+          ViewPlugin.define(() => ({
+            destroy: () => this.handleHostLost(),
+          })),
         ]),
       ]),
     })
@@ -355,6 +366,10 @@ export class InlineDiffReviewOverlay {
       acceptIncomingActive: () => this.acceptDisplayedActive(),
       acceptCurrentActive: () => this.rejectDisplayedActive(),
       close: () => void this.completeAndClose(),
+      revealActive: () => {
+        this.renderSuggestions({ ensureVisible: true })
+        this.options.view.focus()
+      },
     })
   }
 
@@ -424,7 +439,7 @@ export class InlineDiffReviewOverlay {
 
     this.onEditorPointerOver = (event) => {
       const target = event.target
-      if (!(target instanceof Element)) return
+      if (!isInstanceOf(target, Element)) return
       const reviewElement = target.closest('[data-yolo-review-id]')
       const id = Number(reviewElement?.getAttribute('data-yolo-review-id'))
       if (Number.isInteger(id)) this.handleHoverActive(id)
@@ -874,6 +889,55 @@ export class InlineDiffReviewOverlay {
       ],
     })
     this.options.view.focus()
+  }
+
+  /**
+   * The editor holding this review went away with suggestions still pending.
+   * Nobody decided on them, so they count as rejected. The buffer — already
+   * autosaved by Obsidian with the proposed text — is about to be lost, so
+   * the file is computed from it now and written back; otherwise the
+   * unaccepted edit would stay on disk with no review left to undo it.
+   */
+  private handleHostLost(): void {
+    if (this.closed || this.settled) return
+    this.settled = true
+    const { state } = this.options.view
+    const content = state.doc.toString()
+    const changes = this.suggestions
+      .map((suggestion) => {
+        const captured = this.captureActiveDraft(suggestion)
+        this.recordRejectedChange(captured)
+        return resolveSuggestionChange(content, captured, 'original')
+      })
+      .filter(
+        (change) => content.slice(change.from, change.to) !== change.insert,
+      )
+      .sort((left, right) => left.from - right.from)
+    this.suggestions = []
+    const restoredContent = state.changes(changes).apply(state.doc).toString()
+    void this.settleAfterHostLost(restoredContent)
+  }
+
+  private async settleAfterHostLost(restoredContent: string): Promise<void> {
+    const { file, callbacks, abortSignal } = this.options.state
+    try {
+      await this.options.plugin.app.vault.modify(file, restoredContent)
+    } catch (error) {
+      console.error('[YOLO] Failed to restore file after losing review', error)
+    }
+    if (this.closed) return
+    if (!abortSignal?.aborted) {
+      callbacks?.onComplete?.({
+        finalContent: restoredContent,
+        review: {
+          totalChanges: this.totalReviewChanges,
+          rejectedChanges: [...this.rejectedChanges.values()].sort(
+            (left, right) => left.index - right.index,
+          ),
+        },
+      })
+    }
+    this.options.onClose()
   }
 
   private async completeAndClose(): Promise<void> {

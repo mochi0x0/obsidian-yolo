@@ -14,6 +14,7 @@ import {
 } from 'react'
 
 import { useLanguage } from '../../contexts/language-context'
+import { useSettings } from '../../contexts/settings-context'
 import type { ChatMode } from '../../core/agent/chat-mode'
 import type { AgentConversationRunSummary } from '../../core/agent/service'
 import type {
@@ -36,18 +37,19 @@ import type {
 import type { MentionableAssistantQuote } from '../../types/mentionable'
 import type { ReasoningLevel } from '../../types/reasoning'
 import { ToolCallResponseStatus } from '../../types/tool-call.types'
-import type { ForegroundAgentVisualTurnPlan } from '../../utils/chat/foregroundAgentVisualTurns'
-import {
-  buildForegroundAgentVisualTurnPlan,
-  getForegroundAgentFooterForGroup,
-  reuseForegroundAgentVisualTurnPlan,
-} from '../../utils/chat/foregroundAgentVisualTurns'
 import {
   getMentionableKey,
   serializeMentionable,
 } from '../../utils/chat/mentionable'
 import { collectRemovedSelectionHighlightIds } from '../../utils/chat/selection-mentionables'
 import { buildChatTimelineItems } from '../../utils/chat/timeline'
+import {
+  type TimelineTurn,
+  type TurnFacts,
+  buildTurnFacts,
+  getLatestTurnRunState,
+  getSliceTurn,
+} from '../../utils/chat/timelineTurns'
 import {
   buildSubagentResultMap,
   buildTerminalCommandResultMap,
@@ -61,7 +63,11 @@ import { stampUserMessageTimeContext } from '../../utils/prompt/timeContext'
 import type { ChatUserInputRef } from './chat-input/ChatUserInput'
 import { editorStateToPlainText } from './chat-input/utils/editor-state-to-plain-text'
 import { ChatRuntimeActionsProvider } from './chat-runtime-actions-context'
-import { getChatSurfacePreset } from './chat-surface-presets'
+import {
+  getChatSurfacePreset,
+  withChatPreferences,
+} from './chat-surface-presets'
+import type { ChatConversationPaneProps } from './ChatConversationPane'
 import {
   buildAssistantErrorContinuation,
   getDisplayedAssistantToolMessages,
@@ -71,8 +77,8 @@ import type {
   ConversationAssistantGroupProps,
   ConversationTimelineRendererContract,
 } from './conversation-surface-contract'
+import type { ConversationPreferencesController } from './ConversationPreferencesController'
 import { ConversationSurface } from './ConversationSurface'
-import { syncRenderedLatexSelection } from './latex-copy'
 import { LiveEdgeFollowProvider } from './live-edge-follow-context'
 import MessageNavigator from './MessageNavigator'
 import type { MessageNavigatorAnchor } from './MessageNavigator'
@@ -83,16 +89,18 @@ import {
 } from './messageNavigatorUtils'
 import QueryProgress from './QueryProgress'
 import type { QueryProgressState } from './QueryProgress'
+import { syncRenderedLatexSelection } from './rendered-source-copy'
+import {
+  type SubagentDetailRequest,
+  useSubagentDetailRequest,
+} from './tool-cards/subagentDetailRequest'
 import { useAutoScroll } from './useAutoScroll'
 import type { useChatDomainActions } from './useChatDomainActions'
 import { useChatHistoryWindow } from './useChatHistoryWindow'
 import type { useChatInputController } from './useChatInputController'
 import type { useChatRuntimePreferences } from './useChatRuntimePreferences'
 import type { ChatTimelineReadModel } from './useChatTimelineReadModel'
-import {
-  findAssistantGroupIdForRunAnchor,
-  useStableChatTimelineItems,
-} from './useChatTimelineReadModel'
+import { useStableChatTimelineItems } from './useChatTimelineReadModel'
 import { useHistoricalUserMessageDismiss } from './useHistoricalUserMessageDismiss'
 import UserMessageItem from './UserMessageItem'
 import type { useYoloChatSession } from './useYoloChatSession'
@@ -178,12 +186,8 @@ export type YoloChatSurfaceProps = {
   editingAssistantMessageId: string | null
   setEditingAssistantMessageId: Dispatch<SetStateAction<string | null>>
   emptyStateWorkspaceTitle?: ReactNode
-  /** See `ChatConversationPaneProps['emptyStateModuleContent']`. */
-  emptyStateModuleContent?: {
-    title: ReactNode
-    description: ReactNode
-    icon?: ReactNode
-  }
+  /** See `ChatConversationPaneProps['emptyStateOverride']`. */
+  emptyStateOverride?: ChatConversationPaneProps['emptyStateOverride']
   bottomSpacerHeight: number
   footerContent: ReactNode
   runtimeActions: ChatRuntimeActions
@@ -215,20 +219,12 @@ export type YoloChatSurfaceProps = {
   setMessageReasoningMap: Dispatch<SetStateAction<Map<string, ReasoningLevel>>>
   setChatMessages: Dispatch<SetStateAction<ChatMessage[]>>
   conversationModelId: string
-  setConversationModelId: Dispatch<SetStateAction<string>>
-  conversationModelIdRef: MutableRefObject<Map<string, string>>
   conversationAssistantId: string
   reasoningLevel: ReasoningLevel
-  setReasoningLevel: Dispatch<SetStateAction<ReasoningLevel>>
-  conversationReasoningLevelRef: MutableRefObject<Map<string, ReasoningLevel>>
+  /** Changes the shown conversation's model and reasoning level. */
+  preferencesController: ConversationPreferencesController
   selectedAssistantTimeContextEnabled: boolean
-  getReasoningLevelForModelId: (modelId?: string | null) => ReasoningLevel
-  persistReasoningLevelForModel: (
-    modelId: string,
-    level: ReasoningLevel,
-  ) => Promise<void>
   normalizeReasoningLevel: (value?: string) => ReasoningLevel | null
-  setInputMessage: Dispatch<SetStateAction<ChatUserMessage>>
 
   // 输入 / 编辑态 bundle
   focusedMessageId: string | null
@@ -279,7 +275,7 @@ export function YoloChatSurface({
   editingAssistantMessageId,
   setEditingAssistantMessageId,
   emptyStateWorkspaceTitle,
-  emptyStateModuleContent,
+  emptyStateOverride,
   bottomSpacerHeight,
   footerContent,
   runtimeActions,
@@ -305,17 +301,11 @@ export function YoloChatSurface({
   setMessageReasoningMap,
   setChatMessages,
   conversationModelId,
-  setConversationModelId,
-  conversationModelIdRef,
   conversationAssistantId,
   reasoningLevel,
-  setReasoningLevel,
-  conversationReasoningLevelRef,
+  preferencesController,
   selectedAssistantTimeContextEnabled,
-  getReasoningLevelForModelId,
-  persistReasoningLevelForModel,
   normalizeReasoningLevel,
-  setInputMessage,
   focusedMessageId,
   setFocusedMessageId,
   inputMessageId,
@@ -348,7 +338,13 @@ export function YoloChatSurface({
   handleContinueResponse,
 }: YoloChatSurfaceProps) {
   const { t } = useLanguage()
-  const chatSurfacePreset = getChatSurfacePreset('chat')
+  const showResponseInfo =
+    useSettings().settings.chatOptions.showResponseInfo ?? false
+  const chatSurfacePreset = useMemo(
+    () =>
+      withChatPreferences(getChatSurfacePreset('chat'), { showResponseInfo }),
+    [showResponseInfo],
+  )
 
   const groupedChatMessages = chatTimelineReadModel.groupedChatMessages
   const groupedChatMessagesRef = useLatestRef(groupedChatMessages)
@@ -505,27 +501,6 @@ export function YoloChatSurface({
   )
   const compactionDividerAnchorMessageId =
     latestCompactionState?.anchorMessageId ?? null
-  // The latest divider sits inside a turn that goes on past it — the model
-  // compacted through its tool, or the runtime compacted mid-run — so the
-  // slice above it is not where that turn ends and gets no footer.
-  const compactionAnchorSplitsTurn = useMemo(() => {
-    if (compactionDividerAnchorMessageId === null) {
-      return false
-    }
-    if (latestCompactionState?.triggerToolCallId) {
-      return true
-    }
-    const { messageIds, messagesById } = chatTimelineReadModel
-    const nextMessageId =
-      messageIds[messageIds.indexOf(compactionDividerAnchorMessageId) + 1]
-    const nextMessage =
-      nextMessageId === undefined ? undefined : messagesById.get(nextMessageId)
-    return nextMessage !== undefined && nextMessage.role !== 'user'
-  }, [
-    chatTimelineReadModel,
-    compactionDividerAnchorMessageId,
-    latestCompactionState?.triggerToolCallId,
-  ])
   const previousPendingCompactionAnchorMessageIdRef = useRef<string | null>(
     null,
   )
@@ -667,6 +642,33 @@ export function YoloChatSurface({
     [jumpToUserMessage, stopAutoFollow],
   )
 
+  // A detail request from the activity panel (#645): bring the turn holding
+  // the subagent's card into the history window, where the card mounts and
+  // opens its own detail.
+  const subagentDetailRequest = useSubagentDetailRequest()?.request ?? null
+  const navigatedSubagentDetailRequestRef =
+    useRef<SubagentDetailRequest | null>(null)
+  useEffect(() => {
+    if (
+      !subagentDetailRequest ||
+      navigatedSubagentDetailRequestRef.current === subagentDetailRequest
+    ) {
+      return
+    }
+    const assistantIndex = chatMessages.findIndex(
+      (message) =>
+        message.id === subagentDetailRequest.source.assistantMessageId,
+    )
+    for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+      const message = chatMessages[index]
+      if (message.role === 'user') {
+        navigatedSubagentDetailRequestRef.current = subagentDetailRequest
+        handleNavigateToUserMessage(message.id)
+        return
+      }
+    }
+  }, [chatMessages, handleNavigateToUserMessage, subagentDetailRequest])
+
   const {
     onControlPopoverOpenChange: onHistoricalUserMessageControlPopoverOpenChange,
   } = useHistoricalUserMessageDismiss({
@@ -675,9 +677,10 @@ export function YoloChatSurface({
     onDismiss: dismissHistoricalUserMessage,
   })
 
-  // 与迁移前完全一致：仅在渲染出的 Markdown 上同步渲染态 LaTeX 的选区。
+  // 仅在渲染出的 Markdown 上同步渲染态 LaTeX 的选区。
+  // 消息列表按会话 id 重新挂载，滚动容器随之换成新元素；监听必须跟着当前元素
+  // 重绑，否则切换会话后选区判断仍对着已卸载的旧容器，高亮再也不会被清除。
   useEffect(() => {
-    const chatMessagesElement = chatMessagesRef.current
     if (!chatMessagesElement) {
       return
     }
@@ -739,7 +742,7 @@ export function YoloChatSurface({
         latexSelectionSyncFrameRef.current = null
       }
     }
-  }, [])
+  }, [chatMessagesElement])
 
   const activeStreamingMessageId = useMemo(() => {
     for (let index = chatMessages.length - 1; index >= 0; index -= 1) {
@@ -793,6 +796,44 @@ export function YoloChatSurface({
     ],
   )
   const stableChatTimelineItems = useStableChatTimelineItems(chatTimelineItems)
+
+  // Turns come from the whole conversation, not the rendered window, so the
+  // latest turn — the only one that can still be running — is always the
+  // conversation's latest even while an older stretch is on screen.
+  const latestTurnRunState = getLatestTurnRunState(
+    currentConversationRunSummary,
+  )
+  const turnFactsRef = useRef<Map<string, TurnFacts> | undefined>(undefined)
+  const turnFacts = useMemo(() => {
+    const next = buildTurnFacts({
+      groupedChatMessages,
+      turnBoundaryMessageIds:
+        chatTimelineReadModel.assistantGroupBoundaryMessageIds,
+      latestTurnRunState,
+      previous: turnFactsRef.current,
+    })
+    turnFactsRef.current = next
+    return next
+  }, [
+    chatTimelineReadModel.assistantGroupBoundaryMessageIds,
+    groupedChatMessages,
+    latestTurnRunState,
+  ])
+  const sliceTurnsRef = useRef<Map<string, TimelineTurn>>(new Map())
+  const sliceTurns = useMemo(() => {
+    const next = new Map<string, TimelineTurn>()
+    for (const item of stableChatTimelineItems) {
+      if (item.kind !== 'assistant-group') continue
+      const turn = getSliceTurn(
+        turnFacts.get(item.messageIds[0] ?? ''),
+        item.messageIds,
+        sliceTurnsRef.current.get(item.renderKey),
+      )
+      if (turn) next.set(item.renderKey, turn)
+    }
+    sliceTurnsRef.current = next
+    return next
+  }, [stableChatTimelineItems, turnFacts])
 
   const windowedToolCallIds = useMemo(
     () => collectToolCallIdsFromGroupedMessages(windowedGroupedChatMessages),
@@ -885,32 +926,6 @@ export function YoloChatSurface({
     [],
   )
 
-  const runSummaryAssistantGroupId = useMemo(
-    () =>
-      findAssistantGroupIdForRunAnchor({
-        groupedChatMessages,
-        anchorMessageId: currentConversationRunSummary.anchorMessageId,
-      }),
-    [currentConversationRunSummary.anchorMessageId, groupedChatMessages],
-  )
-
-  // 后台任务结果在渲染上会接回对应 tool card，且 subagent/terminal result
-  // standalone group 会被 timeline 过滤掉；因此必须在过滤前的 grouped
-  // messages 上决定“视觉回合”的 footer 归属。
-  const foregroundAgentVisualTurnPlanRef =
-    useRef<ForegroundAgentVisualTurnPlan | null>(null)
-  const foregroundAgentVisualTurnPlan = useMemo(() => {
-    const next = buildForegroundAgentVisualTurnPlan(groupedChatMessages)
-    const stable = foregroundAgentVisualTurnPlanRef.current
-      ? reuseForegroundAgentVisualTurnPlan(
-          foregroundAgentVisualTurnPlanRef.current,
-          next,
-        )
-      : next
-    foregroundAgentVisualTurnPlanRef.current = stable
-    return stable
-  }, [groupedChatMessages])
-
   const handleAssistantGroupEditStart = useCallback(
     (messageId: string) => {
       setEditingAssistantMessageId(messageId)
@@ -972,34 +987,15 @@ export function YoloChatSurface({
       timelineItem: ChatTimelineAssistantGroupItem,
     ): ConversationAssistantGroupProps => {
       const sourceUserMessageId = getSourceUserMessageIdForGroup(messageOrGroup)
-      const foregroundAgentFooter = getForegroundAgentFooterForGroup(
-        foregroundAgentVisualTurnPlan,
-        messageOrGroup,
-      )
-      const containsCompactionAnchor =
-        compactionDividerAnchorMessageId !== null &&
-        messageOrGroup.some(
-          (message) => message.id === compactionDividerAnchorMessageId,
-        )
-      const shouldSuppressCompactionAnchorFooter =
-        containsCompactionAnchor && compactionAnchorSplitsTurn
 
       return {
         conversationId: currentConversationId,
-        conversationRunSummary:
-          timelineItem.groupId === runSummaryAssistantGroupId
-            ? currentConversationRunSummary
-            : undefined,
+        turn: sliceTurns.get(timelineItem.renderKey),
         activeBranchKey: activeBranchByUserMessageId.get(
           sourceUserMessageId ?? '',
         ),
         sourceUserMessageId,
         continuableErrorMessageIds,
-        suppressFooter:
-          shouldSuppressCompactionAnchorFooter ||
-          foregroundAgentFooter?.suppress === true,
-        inlineInfoMessages:
-          foregroundAgentFooter?.inlineInfoMessages ?? messageOrGroup,
         isApplying,
         activeApplyRequestKey,
         onApply: (...args) => timelineHandlersRef.current.handleApply(...args),
@@ -1055,15 +1051,11 @@ export function YoloChatSurface({
       activeAssistantQuotes,
       activeBranchByUserMessageId,
       isApplying,
-      compactionDividerAnchorMessageId,
       continuableErrorMessageIds,
       currentConversationId,
-      currentConversationRunSummary,
       editingAssistantMessageId,
-      foregroundAgentVisualTurnPlan,
-      compactionAnchorSplitsTurn,
-      runSummaryAssistantGroupId,
       shouldHidePendingAssistantPlaceholders,
+      sliceTurns,
       subagentResultsByToolCallId,
       terminalCommandResultsByToolCallId,
       undoingEditSummaryTarget,
@@ -1249,18 +1241,8 @@ export function YoloChatSurface({
               next.set(message.id, id)
               return next
             })
-            setConversationModelId(id)
-            conversationModelIdRef.current.set(currentConversationId, id)
-            const nextReasoningLevel = getReasoningLevelForModelId(id)
-            setReasoningLevel(nextReasoningLevel)
-            conversationReasoningLevelRef.current.set(
-              currentConversationId,
-              nextReasoningLevel,
-            )
-            setInputMessage((prev) => ({
-              ...prev,
-              reasoningLevel: nextReasoningLevel,
-            }))
+            // The draft follows through `onModelChanged`.
+            preferencesController.setModel(id)
           }}
           reasoningLevel={messageReasoningLevel}
           onReasoningChange={(level) => {
@@ -1279,15 +1261,7 @@ export function YoloChatSurface({
                   : msg,
               ),
             )
-            setReasoningLevel(level)
-            conversationReasoningLevelRef.current.set(
-              currentConversationId,
-              level,
-            )
-            void persistReasoningLevelForModel(
-              conversationModelIdValueRef.current,
-              level,
-            )
+            preferencesController.setReasoningLevel(level)
           }}
           currentAssistantId={conversationAssistantId}
           currentChatMode={chatMode}
@@ -1310,13 +1284,12 @@ export function YoloChatSurface({
       conversationModelId,
       currentConversationId,
       focusedMessageId,
-      getReasoningLevelForModelId,
       inputMessageId,
       isCurrentConversationRunActive,
       messageModelMap,
       messageReasoningMap,
       onHistoricalUserMessageControlPopoverOpenChange,
-      persistReasoningLevelForModel,
+      preferencesController,
       reasoningLevel,
       registerChatUserInputRef,
       releaseHighlightIds,
@@ -1419,17 +1392,7 @@ export function YoloChatSurface({
               message !== undefined && message.role !== 'user',
           )
         const sourceUserMessageId = getSourceUserMessageIdForGroup(messages)
-        const foregroundAgentFooter = getForegroundAgentFooterForGroup(
-          foregroundAgentVisualTurnPlan,
-          messages,
-        )
-        const containsCompactionAnchor =
-          compactionDividerAnchorMessageId !== null &&
-          timelineItem.messageIds.includes(compactionDividerAnchorMessageId)
-        const shouldSuppressCompactionAnchorFooter =
-          containsCompactionAnchor && compactionAnchorSplitsTurn
-        const isRunSummaryGroup =
-          timelineItem.groupId === runSummaryAssistantGroupId
+        const turn = sliceTurns.get(timelineItem.renderKey)
         const isEditingGroup =
           editingAssistantMessageId !== null &&
           timelineItem.messageIds.includes(editingAssistantMessageId)
@@ -1439,9 +1402,9 @@ export function YoloChatSurface({
           timelineItem.revision,
           currentConversationId,
           activeBranchByUserMessageId.get(sourceUserMessageId ?? '') ?? '',
-          foregroundAgentFooter?.suppress === true,
-          getRenderVersionObjectId(foregroundAgentFooter?.inlineInfoMessages),
-          shouldSuppressCompactionAnchorFooter,
+          turn?.isEnd ?? '',
+          turn?.runState ?? '',
+          getRenderVersionObjectId(turn?.messages),
           chatSurfacePreset.assistantActions.showInlineInfo,
           chatSurfacePreset.assistantActions.showRetryAction,
           chatSurfacePreset.assistantActions.showInsertAction,
@@ -1466,16 +1429,6 @@ export function YoloChatSurface({
           isEditingGroup ? editingAssistantMessageId : '',
           shouldHidePendingAssistantPlaceholders,
           undoingEditSummaryTarget ?? '',
-          isRunSummaryGroup,
-          isRunSummaryGroup ? currentConversationRunSummary.status : '',
-          isRunSummaryGroup ? currentConversationRunSummary.isRunning : '',
-          isRunSummaryGroup
-            ? currentConversationRunSummary.isWaitingApproval
-            : '',
-          isRunSummaryGroup
-            ? currentConversationRunSummary.isWaitingUserInput
-            : '',
-          isRunSummaryGroup ? currentConversationRunSummary.isAbortable : '',
         ].join('|')
       }
 
@@ -1523,7 +1476,6 @@ export function YoloChatSurface({
       chatMode,
       chatSurfacePreset,
       chatTimelineReadModel.messagesById,
-      compactionDividerAnchorMessageId,
       compactionDividerDescription,
       compactionDividerTitle,
       compactionPendingDescription,
@@ -1531,20 +1483,17 @@ export function YoloChatSurface({
       conversationAssistantId,
       conversationModelId,
       currentConversationId,
-      currentConversationRunSummary,
       editingAssistantMessageId,
       enteringCompactionDividerAnchorMessageId,
       focusedMessageId,
-      foregroundAgentVisualTurnPlan,
       isCurrentConversationRunActive,
-      runSummaryAssistantGroupId,
-      compactionAnchorSplitsTurn,
       messageModelMap,
       messageReasoningMap,
       queryProgress,
       reasoningLevel,
       selectedAssistantTimeContextEnabled,
       shouldHidePendingAssistantPlaceholders,
+      sliceTurns,
       subagentResultsByToolCallId,
       terminalCommandResultsByToolCallId,
       undoingEditSummaryTarget,
@@ -1625,7 +1574,7 @@ export function YoloChatSurface({
           ),
         }}
         emptyStateWorkspaceTitle={emptyStateWorkspaceTitle}
-        emptyStateModuleContent={emptyStateModuleContent}
+        emptyStateOverride={emptyStateOverride}
         emptyStateAskDescription={t(
           'chat.emptyState.askDescription',
           '适合提问、润色与改写，专注表达本身',

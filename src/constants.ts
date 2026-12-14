@@ -9,6 +9,7 @@ import {
 } from './types/provider.types'
 
 export const CHAT_VIEW_TYPE = 'yolo-chat-view'
+export const SPARKLE_VIEW_TYPE = 'yolo-sparkle-view'
 
 // Empty-string sentinel; display layer localizes via getConversationDisplayTitle.
 export const DEFAULT_UNTITLED_CONVERSATION_TITLE = ''
@@ -16,12 +17,12 @@ export const DEFAULT_UNTITLED_CONVERSATION_TITLE = ''
 export const LEGACY_UNTITLED_CONVERSATION_TITLES = ['新消息', '新对话'] as const
 
 // Default model ids (with provider prefix)
-export const DEFAULT_CHAT_MODEL_ID = 'openai/gpt-5'
-export const DEFAULT_CHAT_TITLE_MODEL_ID = 'openai/gpt-4.1-mini'
+export const DEFAULT_CHAT_MODEL_ID = 'openai/gpt-6.2-sol'
+export const DEFAULT_CHAT_TITLE_MODEL_ID = 'openai/gpt-6-luna'
 
 // Recommended model ids (with provider prefix)
-export const RECOMMENDED_MODELS_FOR_CHAT = ['openai/gpt-4.1']
-export const RECOMMENDED_MODELS_FOR_CHAT_TITLE = ['openai/gpt-4.1-mini']
+export const RECOMMENDED_MODELS_FOR_CHAT = ['openai/gpt-6.2-sol']
+export const RECOMMENDED_MODELS_FOR_CHAT_TITLE = ['openai/gpt-6-luna']
 export const RECOMMENDED_MODELS_FOR_EMBEDDING = [
   'openai/text-embedding-3-small',
 ]
@@ -30,6 +31,7 @@ export const DEFAULT_CHAT_TITLE_PROMPT = {
   en: 'You are a title generator. Generate a concise conversation title based on the first user message. Output the title only.',
   zh: '你是一个标题生成器。请基于用户首条消息生成一个简洁的会话标题，直接输出标题本身。',
   it: "Sei un generatore di titoli. Genera un titolo di conversazione conciso in base al primo messaggio dell'utente. Restituisci solo il titolo.",
+  ar: 'أنت مولّد عناوين. أنشئ عنوانًا موجزًا للمحادثة بناءً على أول رسالة من المستخدم. اكتب العنوان فقط.',
 } as const
 
 const REQUEST_TRANSPORT_MODE_SETTING = {
@@ -549,8 +551,20 @@ export const DEFAULT_PROVIDERS: readonly LLMProvider[] = [
 export const DEFAULT_CHAT_MODELS: readonly ChatModel[] = [
   {
     providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-5',
-    model: 'gpt-5',
+    id: 'openai/gpt-6.2-sol',
+    model: 'gpt-6.2-sol',
+    enable: true,
+  },
+  {
+    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
+    id: 'openai/gpt-6.1-terra',
+    model: 'gpt-6.1-terra',
+    enable: false,
+  },
+  {
+    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
+    id: 'openai/gpt-6-luna',
+    model: 'gpt-6-luna',
     enable: true,
   },
   {
@@ -566,49 +580,6 @@ export const DEFAULT_CHAT_MODELS: readonly ChatModel[] = [
     id: 'chatgpt-oauth/gpt-5.4',
     model: 'gpt-5.4',
     name: 'GPT-5.4',
-    enable: false,
-    reasoningType: 'openai',
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-5-mini',
-    model: 'gpt-5-mini',
-    enable: false,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-5-nano',
-    model: 'gpt-5-nano',
-    enable: false,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-4.1',
-    model: 'gpt-4.1',
-    enable: true,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-4.1-mini',
-    model: 'gpt-4.1-mini',
-    enable: true,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-4o',
-    model: 'gpt-4o',
-    enable: false,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/gpt-4o-mini',
-    model: 'gpt-4o-mini',
-    enable: false,
-  },
-  {
-    providerId: PROVIDER_PRESET_INFO.openai.defaultProviderId,
-    id: 'openai/o3',
-    model: 'o3',
     enable: false,
     reasoningType: 'openai',
   },

@@ -422,6 +422,7 @@ export class ObsidianModuleUiCapabilityProvider
             handle.setValue(text)
           },
           getScrollLine: () => handle.getScrollLine(),
+          getReadingPosition: () => handle.getReadingPosition(),
           scrollToLine: (line: number, onSettled?: () => void) => {
             requireFiniteNumber(line, 'Markdown content view scroll line')
             requireOptionalFunction(
@@ -429,6 +430,15 @@ export class ObsidianModuleUiCapabilityProvider
               'Markdown content view scroll callback',
             )
             handle.scrollToLine(line, onSettled)
+          },
+          scrollTo: (line: number, offset: number, onSettled?: () => void) => {
+            requireFiniteNumber(line, 'Markdown content view line')
+            requireFiniteNumber(offset, 'Markdown content view scroll offset')
+            requireOptionalFunction(
+              onSettled,
+              'Markdown content view scroll callback',
+            )
+            handle.scrollTo(line, offset, onSettled)
           },
           destroy: () => {
             contentViews.delete(handle)
@@ -519,6 +529,15 @@ export class ObsidianModuleUiCapabilityProvider
           openAtLine: (line: number) => {
             requireFiniteNumber(line, 'Markdown editor scroll line')
             handle.openAtLine(line)
+          },
+          getScrollOffset: (line: number) => {
+            requireFiniteNumber(line, 'Markdown editor line')
+            return handle.getScrollOffset(line)
+          },
+          openAt: (line: number, offset: number) => {
+            requireFiniteNumber(line, 'Markdown editor line')
+            requireFiniteNumber(offset, 'Markdown editor scroll offset')
+            handle.openAt(line, offset)
           },
           destroy: () => {
             editors.delete(handle)

@@ -160,11 +160,11 @@ function UpdateToast() {
     primaryCta,
     hasSelfUpdate,
     isSelfUpdateError,
-    showCommunityPluginsFallback,
+    showInstallGuideFallback,
     releaseUrl,
-    openCommunityPlugins,
+    openInstallGuide,
   } = usePluginUpdatePrimaryCta({
-    onOpenCommunityPlugins: () => setHiddenForSession(true),
+    onOpenInstallGuide: () => setHiddenForSession(true),
   })
 
   const [exiting, setExiting] = useState(false)
@@ -429,7 +429,7 @@ function UpdateToast() {
 
       <div className="yolo-update-toast-divider" />
 
-      <div className="yolo-update-toast-body">
+      <div className="yolo-update-toast-body yolo-scrollbar-autohide">
         {selectedOffer?.status === 'success' ? (
           <div className="yolo-update-toast-success">
             {language === 'zh'
@@ -486,20 +486,14 @@ function UpdateToast() {
                 {t('update.autoUpdateLater')}
               </button>
             ) : null}
-            {coreUpdate && showCommunityPluginsFallback && hasSelfUpdate ? (
+            {coreUpdate && showInstallGuideFallback && hasSelfUpdate ? (
               <button
                 type="button"
                 className="yolo-update-toast-secondary-btn"
-                title={t(
-                  'update.updateInCommunityPlugins',
-                  'Update in community plugins',
-                )}
-                onClick={openCommunityPlugins}
+                title={t('update.openInstallGuide', 'How to update')}
+                onClick={openInstallGuide}
               >
-                {t(
-                  'update.updateInCommunityPlugins',
-                  'Update in community plugins',
-                )}
+                {t('update.openInstallGuide', 'How to update')}
               </button>
             ) : null}
             <button

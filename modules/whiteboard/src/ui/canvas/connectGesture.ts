@@ -57,6 +57,7 @@ import type { CanvasCore } from './core'
 import { isSoleSelection } from './dragGestures'
 import type { EdgeLayer } from './edgeLayer'
 import type { PassageSource } from './passagePoints'
+import type { HoldPointer } from './pointerHold'
 
 const CARD_CONNECT_TARGET_CLASS = 'yolo-whiteboard-card-connect-target'
 
@@ -107,8 +108,8 @@ export type ConnectGestureDeps = Readonly<{
   core: CanvasCore
   viewportEl: HTMLElement
   /** The in-flight connection's curve. A sibling of the edges group rather
-   * than a child, so `rebuildEdgesSvg`'s wholesale replaceChildren never
-   * takes it out from under a live gesture. */
+   * than a child, so a wholesale clear of that group
+   * (`clearEdgesSvg`) never takes it out from under a live gesture. */
   previewPathEl: SVGPathElement
   /** The preview's runs on over a card to the passage an end reaches, over
    * the cards where the curve is under them (as EdgeLayer draws an edge's). */
@@ -128,10 +129,12 @@ export type ConnectGestureDeps = Readonly<{
   ) => PassagePlacement | null
   /** Makes this the gesture in flight. */
   begin: (interaction: ConnectInteraction) => void
-  rebuildEdgesSvg: () => void
+  syncEdgesSvg: () => void
   enterEditMode: (id: NodeId) => void
   /** What a click on the card means (`DragGestures.clickCard`). */
   clickCard: (id: NodeId, wasSoleSelection: boolean, e: PointerEvent) => void
+  /** What a gesture holds the pointer on, and the cursor it shows. */
+  holdPointer: HoldPointer
   /** An edge was made or re-attached reaching these passages — the
    * selection one was pulled from may now be marked where it was read. */
   passagesConnected: (anchors: readonly EdgeAnchor[]) => void
@@ -296,7 +299,9 @@ export class ConnectGesture {
       target: null,
       targetPassage: null,
     })
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    // An edge taken by an end is carried, as a card is; one drawn out of a
+    // connection point points where it is going.
+    this.deps.holdPointer(e.pointerId, edgeId === null ? 'pointer' : 'grabbing')
   }
 
   update(interaction: ConnectInteraction, e: PointerEvent): void {
@@ -656,7 +661,7 @@ export class ConnectGesture {
                 },
           ),
     )
-    this.deps.rebuildEdgesSvg()
+    this.deps.syncEdgesSvg()
     this.deps.passagesConnected(
       [interaction.passage, landed].filter(
         (anchor): anchor is EdgeAnchor => !!anchor,

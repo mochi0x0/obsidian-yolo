@@ -57,6 +57,7 @@ function groupNode(label?: string): GroupNode {
     y: 0,
     w: 400,
     h: 400,
+    members: [],
     ...(label === undefined ? {} : { label }),
     extra: {},
   }
@@ -188,11 +189,13 @@ describe('cardMarkdownWindow', () => {
     expect(cardMarkdownWindow(markdown, 200, 4)).toBe('gamma\n\ndelta')
   })
 
-  it('backs a start inside a block up to where that block begins', () => {
-    const markdown = 'alpha\n\nbeta one\nbeta two\nbeta three\n\ngamma'
-    expect(cardMarkdownWindow(markdown, 200, 4)).toBe(
-      'beta one\nbeta two\nbeta three\n\ngamma',
-    )
+  it('starts at the line it is given, where the preview starts a block', () => {
+    // An item of a tight list, and a paragraph straight after a heading:
+    // blocks the preview starts, with no blank line before them.
+    const list = '- one\n- two\n- three'
+    expect(cardMarkdownWindow(list, 200, 1)).toBe('- two\n- three')
+    const headed = '# Title\nbody\n\nmore'
+    expect(cardMarkdownWindow(headed, 200, 1)).toBe('body\n\nmore')
   })
 
   it('never begins inside a fenced block, where the closing fence would open one', () => {
@@ -277,6 +280,34 @@ describe('blockStartLine', () => {
 
   it('clamps a line past the end of the note to its last block', () => {
     expect(blockStartLine(markdown, 999)).toBe(10)
+  })
+  it('never lands inside a list a blank line does not end', () => {
+    const list = [
+      'intro', // 0
+      '', // 1
+      '1. first', // 2
+      '', // 3
+      '2. second', // 4
+      '', // 5
+      '    more of the second', // 6
+      '', // 7
+      'after the list', // 8
+    ].join('\n')
+    expect(blockStartLine(list, 4)).toBe(2)
+    expect(blockStartLine(list, 6)).toBe(2)
+    expect(blockStartLine(list, 8)).toBe(8)
+  })
+
+  it('takes a list that interrupts a paragraph as part of it', () => {
+    const list = ['para', '- one', '', '- two'].join('\n')
+    expect(blockStartLine(list, 3)).toBe(0)
+  })
+
+  it('never lands inside a $$ formula, blank line or not', () => {
+    const math = ['text', '', '$$', 'a', '', 'b', '$$', '', 'after'].join('\n')
+    expect(blockStartLine(math, 5)).toBe(2)
+    expect(blockStartLine(math, 8)).toBe(8)
+    expect(blockStartLine(['$$x$$', '', 'next'].join('\n'), 2)).toBe(2)
   })
 })
 

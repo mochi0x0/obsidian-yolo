@@ -26,6 +26,7 @@ import { MinimapPrefs } from './host/minimapPrefs'
 import { OpenBoards } from './host/openBoards'
 import { PictureStore, type PictureStores } from './host/pictureStore'
 import { ReaderPanelPrefs } from './host/readerPanelPrefs'
+import { RemoteImages } from './host/remoteImages'
 import { registerWhiteboardRenameRewriter } from './host/renameRewriter'
 import {
   contributeWhiteboardSettings,
@@ -73,6 +74,12 @@ yolo.registerModule({
       host.privateStorage.deviceLocal,
       reportError,
     )
+    const remoteImages = new RemoteImages(
+      host.privateStorage.deviceLocal,
+      host.network,
+      reportError,
+    )
+    host.lifecycle.add(() => remoteImages.dispose())
     // Every board file in memory, once, shared by its own tab and every
     // portal onto it.
     const boardDocuments = new BoardDocuments(host, reportError)
@@ -97,13 +104,23 @@ yolo.registerModule({
         'image thumbnail',
         reportError,
       ),
-      card: new PictureStore(
+      page: new PictureStore(
         host.privateStorage.deviceLocal,
-        'card-pictures',
-        'card picture',
+        'page-thumbnails',
+        'page thumbnail',
+        reportError,
+      ),
+      typeset: new PictureStore(
+        host.privateStorage.deviceLocal,
+        'card-typesets',
+        'card typeset',
         reportError,
       ),
     }
+    // Card pictures are typeset now and made again rather than kept
+    // (ui/pictures/typesetCards.ts): what earlier versions kept of them on
+    // this device goes, once, when the first board opens.
+    let staleCardPicturesRemoved = false
     host.lifecycle.add(() => {
       for (const store of Object.values(pictureStores)) store.dispose()
     })
@@ -120,6 +137,13 @@ yolo.registerModule({
         annotationPrefs.load()
         minimapPrefs.load()
         boardCameras.load()
+        remoteImages.load()
+        if (!staleCardPicturesRemoved) {
+          staleCardPicturesRemoved = true
+          void host.privateStorage.deviceLocal
+            .remove('card-pictures')
+            .catch(() => undefined)
+        }
         const canvas = new WhiteboardCanvas(
           context,
           host,
@@ -130,6 +154,7 @@ yolo.registerModule({
           minimapPrefs,
           boardCameras,
           boardDocuments,
+          remoteImages,
         )
         const forgetOpenBoard = openBoards.add(canvas)
         // "The current board", for the commands that act on one.
@@ -141,6 +166,7 @@ yolo.registerModule({
           getViewData: () => canvas.getViewData(),
           clear: () => canvas.clear(),
           onResize: () => canvas.onResize(),
+          focus: () => canvas.focus(),
           dispose: () => {
             forgetOpenBoard()
             canvas.dispose()

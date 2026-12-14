@@ -24,6 +24,7 @@ import type {
   NodeId,
   NodeSide,
   PortalView,
+  SpreadRect,
 } from './fileFormat'
 import { behindPortal } from './nodePath'
 
@@ -44,6 +45,9 @@ export type NodePatch = Readonly<{
   /** Where a portal looks into the board behind it, and at what scale
    * (fileFormat.ts's `BoardWindow`). Replaces the whole view. */
   view?: PortalView
+  /** A group's hand-set range (fileFormat.ts's `GroupNode.bounds`);
+   * `undefined` clears it. */
+  bounds?: SpreadRect
 }>
 
 /** Fields `updateEdge` may patch: where an edge is attached, and everything
@@ -90,34 +94,40 @@ export function updateNode(board: Board, id: NodeId, patch: NodePatch): Board {
 }
 
 /**
- * Moves a card's reading window (fileFormat.ts's `startLine`).
+ * Moves a card's reading window (fileFormat.ts's `startLine`,
+ * `startOffset`): the block it is laid out from and how far down it the
+ * card's top is.
  *
  * A card read from the top carries no field at all rather than a
  * `startLine: 0`: the common case is a card nobody has scrolled, and the file
- * should not grow a key for every one of them.
- *
- * Kept to two decimals. The fraction is not noise — Obsidian's coordinate
- * interpolates within a *section*, and a section can be a forty-line
- * paragraph — but nothing downstream can tell 119.87 from 119.8675595238.
+ * should not grow a key for every one of them. Likewise an offset of 0.
+ * The offset is kept to two decimals: nothing downstream can tell more.
  */
 export function boardWithReadingWindow(
   board: Board,
   id: NodeId,
   line: number,
+  offset = 0,
 ): Board {
   const index = board.nodes.findIndex((node) => node.id === id)
   if (index === -1) return board
   const current = board.nodes[index]
   if (current.type !== 'text' && current.type !== 'file') return board
   const startLine =
-    Number.isFinite(line) && line >= 1
-      ? Math.round(line * 100) / 100
+    Number.isFinite(line) && line >= 1 ? Math.floor(line) : undefined
+  const startOffset =
+    Number.isFinite(offset) && offset > 0
+      ? Math.round(offset * 100) / 100
       : undefined
-  if (current.startLine === startLine) return board
+  if (current.startLine === startLine && current.startOffset === startOffset) {
+    return board
+  }
 
-  const next = { ...current } as { startLine?: number }
+  const next = { ...current } as { startLine?: number; startOffset?: number }
   if (startLine === undefined) delete next.startLine
   else next.startLine = startLine
+  if (startOffset === undefined) delete next.startOffset
+  else next.startOffset = startOffset
 
   const nodes = board.nodes.slice()
   nodes[index] = next as BoardNode
@@ -154,6 +164,64 @@ export function boardWithPageWindow(
 }
 
 /**
+ * What an HTML card's page has reported of itself (fileFormat.ts's
+ * `startScroll` and `storage`), written to its node — the same rules as
+ * `boardWithPageWindow`: the top of the page and an empty storage carry no
+ * field, and the scroll is kept to four decimals, a ten-thousandth of the
+ * page, which is a few pixels on any page a card shows.
+ */
+export function boardWithPageMemory(
+  board: Board,
+  id: NodeId,
+  memory: Readonly<{
+    scroll: number
+    storage: Readonly<Record<string, string>>
+  }>,
+): Board {
+  const index = board.nodes.findIndex((node) => node.id === id)
+  if (index === -1) return board
+  const current = board.nodes[index]
+  if (current.type !== 'file') return board
+  const rounded = Math.round(memory.scroll * 10000) / 10000
+  const startScroll =
+    Number.isFinite(rounded) && rounded > 0 && rounded < 1 ? rounded : undefined
+  const storage =
+    Object.keys(memory.storage).length > 0 ? memory.storage : undefined
+  if (
+    current.startScroll === startScroll &&
+    sameStorage(current.storage, storage)
+  ) {
+    return board
+  }
+
+  const next: {
+    startScroll?: number
+    storage?: Readonly<Record<string, string>>
+  } = { ...current }
+  if (startScroll === undefined) delete next.startScroll
+  else next.startScroll = startScroll
+  if (storage === undefined) delete next.storage
+  else next.storage = storage
+
+  const nodes = board.nodes.slice()
+  nodes[index] = next as BoardNode
+  return { ...board, nodes }
+}
+
+function sameStorage(
+  a: Readonly<Record<string, string>> | undefined,
+  b: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every(
+    (key) => Object.prototype.hasOwnProperty.call(b, key) && a[key] === b[key],
+  )
+}
+
+/**
  * Swaps one node for another that keeps its id — the "same node, different
  * identity" operation, used when a text node is converted into a file node.
  *
@@ -187,7 +255,22 @@ export function removeNode(board: Board, id: NodeId): Board {
   if (!board.nodes.some((node) => node.id === id)) {
     throw new Error(`removeNode: node "${id}" not found`)
   }
-  const nodes = board.nodes.filter((node) => node.id !== id)
+  const removed = board.nodes.find((node) => node.id === id)
+  // A group deleted is its frame gone: what it held stays where it is, in
+  // the group that held the group, if one did.
+  const handedOn = removed?.type === 'group' ? removed.members : []
+  const nodes = board.nodes.flatMap((node): BoardNode[] => {
+    if (node.id === id) return []
+    if (node.type !== 'group' || !node.members.includes(id)) return [node]
+    return [
+      {
+        ...node,
+        members: node.members.flatMap((member) =>
+          member === id ? handedOn : [member],
+        ),
+      },
+    ]
+  })
   // An edge ends on the node, or on a card behind it when it is a portal
   // (domain/nodePath.ts): either way it has nothing left to end on.
   const behind = behindPortal(id, '')
@@ -219,9 +302,23 @@ export function moveNodes(
     }
   }
   const nodes = board.nodes.map((node) =>
-    idSet.has(node.id) ? { ...node, x: node.x + dx, y: node.y + dy } : node,
+    idSet.has(node.id) ? placedAt(node, node.x + dx, node.y + dy) : node,
   )
   return { ...board, nodes }
+}
+
+/** `node` with its top-left corner at `x`, `y` — a group's hand-set range
+ * (fileFormat.ts's `GroupNode.bounds`) going with it, since the range is
+ * where the frame is kept, not a place on the board. */
+function placedAt(node: BoardNode, x: number, y: number): BoardNode {
+  if (node.type !== 'group' || !node.bounds) return { ...node, x, y }
+  const { bounds } = node
+  return {
+    ...node,
+    x,
+    y,
+    bounds: { ...bounds, x: bounds.x + x - node.x, y: bounds.y + y - node.y },
+  }
 }
 
 /**
@@ -257,7 +354,7 @@ export function setNodePositions(
       return node
     }
     changed = true
-    return { ...node, x: position.x, y: position.y }
+    return placedAt(node, position.x, position.y)
   })
   return changed ? { ...board, nodes } : board
 }

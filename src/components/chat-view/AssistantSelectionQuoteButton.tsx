@@ -17,6 +17,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { useLanguage } from '../../contexts/language-context'
 import type { MentionableAssistantQuote } from '../../types/mentionable'
 import { getMaxAssistantQuoteNumber } from '../../utils/chat/selection-mentionables'
+import { isInstanceOf } from '../../utils/dom/window-context'
 
 type AssistantQuotePayload = Pick<
   MentionableAssistantQuote,
@@ -156,6 +157,54 @@ function resolveSelectorRange(
   return range.toString() === selector.exact ? range : null
 }
 
+const MESSAGE_LIST_SELECTOR = '.yolo-chat-messages'
+const CONTENT_SELECTOR = '.yolo-assistant-message-selectable-content'
+const INTERACTIVE_SELECTOR =
+  'button, a, input, textarea, select, [contenteditable="true"]'
+
+/** Where a selection may begin: the whole message list, blank space included. */
+function getSelectionSurface(container: HTMLElement): HTMLElement {
+  return container.closest<HTMLElement>(MESSAGE_LIST_SELECTOR) ?? container
+}
+
+/**
+ * A selection may cover several assistant messages; exactly one of them
+ * offers the quote. That is the message the drag started in, or, when it
+ * started in blank space, the first message the selection covers.
+ */
+function ownsSelection(
+  content: HTMLElement,
+  anchorNode: Node | null,
+  range: Range,
+): boolean {
+  if (!range.intersectsNode(content)) return false
+  const anchorElement = isInstanceOf(anchorNode, Element)
+    ? anchorNode
+    : (anchorNode?.parentElement ?? null)
+  const anchorContent = anchorElement?.closest(CONTENT_SELECTOR)
+  if (anchorContent) return anchorContent === content
+  const firstCovered = Array.from(
+    getSelectionSurface(content).querySelectorAll(CONTENT_SELECTOR),
+  ).find((candidate) => range.intersectsNode(candidate))
+  return firstCovered === content
+}
+
+/**
+ * The part of `range` inside `content`, which `range` must intersect. A drag
+ * that starts or ends in the blank space around the body text still selects
+ * the text it covers.
+ */
+function clampRangeToContent(range: Range, content: HTMLElement): Range {
+  const clamped = range.cloneRange()
+  if (!content.contains(clamped.startContainer)) {
+    clamped.setStart(content, 0)
+  }
+  if (!content.contains(clamped.endContainer)) {
+    clamped.setEnd(content, content.childNodes.length)
+  }
+  return clamped
+}
+
 function createSelector(
   container: HTMLElement,
   sourceRange: Range,
@@ -204,11 +253,17 @@ function toLocalRect(rect: DOMRect, containerRect: DOMRect): LocalRect {
   }
 }
 
-function getAnnotationBoundaryRect(container: HTMLElement): DOMRect {
-  return (
+/** The horizontal span floating UI may occupy: the message list's content
+ * box, so its scrollbar gutter does not count as room. */
+function getAnnotationBoundaryRect(container: HTMLElement): {
+  left: number
+  right: number
+} {
+  const boundary =
     container.closest<HTMLElement>('.yolo-chat-messages') ??
     container.ownerDocument.documentElement
-  ).getBoundingClientRect()
+  const left = boundary.getBoundingClientRect().left + boundary.clientLeft
+  return { left, right: left + boundary.clientWidth }
 }
 
 export default function AssistantSelectionQuoteButton({
@@ -224,7 +279,7 @@ export default function AssistantSelectionQuoteButton({
   const containerRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  const editorRef = useRef<HTMLInputElement>(null)
+  const editorRef = useRef<HTMLTextAreaElement>(null)
   const editorContainerRef = useRef<HTMLDivElement>(null)
   const finalizeSelectionFrameRef = useRef<number | null>(null)
   const isSelectingRef = useRef(false)
@@ -299,19 +354,13 @@ export default function AssistantSelectionQuoteButton({
       return
     }
 
-    const anchorNode = selection.anchorNode
-    const focusNode = selection.focusNode
-    if (
-      !anchorNode ||
-      !focusNode ||
-      !content.contains(anchorNode) ||
-      !content.contains(focusNode)
-    ) {
+    const selectedRange = selection.getRangeAt(0)
+    if (!ownsSelection(content, selection.anchorNode, selectedRange)) {
       hideSelectionAction()
       return
     }
 
-    const range = selection.getRangeAt(0)
+    const range = clampRangeToContent(selectedRange, content)
     const selector = createSelector(content, range)
     const rects = getRangeRects(range)
     const rect = rects.at(-1)
@@ -440,6 +489,21 @@ export default function AssistantSelectionQuoteButton({
       finalizeSelectionFrameRef.current = null
     }
 
+    // Any press in the message list may start a selection that ends up
+    // covering this message; `processSelection` decides whether it does.
+    // Pressing a control (the quote button, a marker, a link) is not a
+    // selection, except inside the body text, where links are just text.
+    const isSelectionStart = (target: Node) => {
+      const container = containerRef.current
+      if (!container) return false
+      if (contentRef.current?.contains(target)) return true
+      if (!getSelectionSurface(container).contains(target)) return false
+      const element = isInstanceOf(target, Element)
+        ? target
+        : target.parentElement
+      return !element?.closest(INTERACTIVE_SELECTOR)
+    }
+
     const beginSelection = () => {
       cancelFinalizeSelection()
       isSelectingRef.current = true
@@ -462,9 +526,8 @@ export default function AssistantSelectionQuoteButton({
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target
-      const NodeCtor = win.Node
-      if (!(target instanceof NodeCtor)) return
-      if (!contentRef.current?.contains(target)) {
+      if (!isInstanceOf(target, Node)) return
+      if (!isSelectionStart(target)) {
         if (!buttonRef.current?.contains(target)) hideSelectionAction()
         return
       }
@@ -515,8 +578,7 @@ export default function AssistantSelectionQuoteButton({
 
     const handleSelectStart = (event: Event) => {
       const target = event.target
-      const NodeCtor = win.Node
-      if (target instanceof NodeCtor && contentRef.current?.contains(target)) {
+      if (isInstanceOf(target, Node) && isSelectionStart(target)) {
         beginSelection()
       }
     }
@@ -611,11 +673,26 @@ export default function AssistantSelectionQuoteButton({
 
   useEffect(() => {
     if (!activeDraft) return
-    const frameId = window.requestAnimationFrame(() =>
-      editorRef.current?.focus(),
-    )
+    const frameId = window.requestAnimationFrame(() => {
+      const editor = editorRef.current
+      if (!editor) return
+      editor.focus()
+      // Reopening an existing comment continues it rather than prepending.
+      editor.setSelectionRange(editor.value.length, editor.value.length)
+    })
     return () => window.cancelAnimationFrame(frameId)
   }, [activeDraft?.id])
+
+  // The editor grows with its comment; CSS caps it and scrolls past that.
+  const activeComment = activeDraft?.comment
+  useLayoutEffect(() => {
+    const editor = editorRef.current
+    if (!editor) return
+    editor.setCssProps({ '--yolo-annotation-editor-height': 'auto' })
+    editor.setCssProps({
+      '--yolo-annotation-editor-height': `${editor.scrollHeight}px`,
+    })
+  }, [activeComment, editorPosition])
 
   const handleMouseDown = useCallback((event: ReactMouseEvent) => {
     event.preventDefault()
@@ -719,11 +796,10 @@ export default function AssistantSelectionQuoteButton({
   }, [activeDraft, handleSave])
 
   const handleEditorBlur = useCallback(
-    (event: ReactFocusEvent<HTMLInputElement>) => {
+    (event: ReactFocusEvent<HTMLTextAreaElement>) => {
       const nextTarget = event.relatedTarget
       const editor = editorContainerRef.current
-      const NodeCtor = editor?.ownerDocument.defaultView?.Node ?? Node
-      if (nextTarget instanceof NodeCtor && editor?.contains(nextTarget)) {
+      if (isInstanceOf(nextTarget, Node) && editor?.contains(nextTarget)) {
         return
       }
       dismissEditor()
@@ -736,9 +812,8 @@ export default function AssistantSelectionQuoteButton({
     const doc = containerRef.current?.ownerDocument ?? document
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target
-      const NodeCtor = doc.defaultView?.Node ?? Node
       if (
-        target instanceof NodeCtor &&
+        isInstanceOf(target, Node) &&
         editorContainerRef.current?.contains(target)
       ) {
         return
@@ -873,15 +948,16 @@ export default function AssistantSelectionQuoteButton({
           }}
           onMouseDown={(event) => event.stopPropagation()}
         >
-          <input
+          <textarea
             ref={editorRef}
-            type="text"
+            rows={1}
             value={activeDraft.comment ?? ''}
             placeholder={commentPlaceholder}
             onChange={(event) => handleCommentChange(event.currentTarget.value)}
             onBlur={handleEditorBlur}
             onKeyDown={(event) => {
-              if (event.key === 'Enter') {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 handleSave()
               } else if (event.key === 'Escape') {

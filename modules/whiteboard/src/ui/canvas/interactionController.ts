@@ -20,6 +20,7 @@ import {
   type NodeSide,
   isPlainText,
 } from '../../domain/fileFormat'
+import { isFolded } from '../../domain/groupFold'
 import { isPortal, shownPart } from '../../domain/portals'
 import {
   type CardRect,
@@ -42,7 +43,6 @@ import {
   EDGE_HIT_CLASS,
   EDGE_HIT_STROKE_WORLD_PX,
   EDGE_LABEL_CLASS,
-  GROUP_LABEL_CLASS,
   PAN_FLING_MAX_IDLE_MS,
   PAN_FLING_MIN_SPEED,
   PAN_FLING_SAMPLE_MS,
@@ -68,8 +68,10 @@ import type { DropImport } from './dropImport'
 import type { EdgeLayer } from './edgeLayer'
 import type { EditingController } from './editingController'
 import { isTypingIntoField } from './keymapController'
+import { TITLE_CLASS } from './nodeTitle'
 import type { PassagePoints } from './passagePoints'
 import type { PdfIntegration } from './pdfIntegration'
+import { type HoldPointer, holdPointerOn } from './pointerHold'
 import type { SnapGuideLayer } from './snapGuideLayer'
 import type { ToolbarController } from './toolbarController'
 
@@ -89,6 +91,13 @@ const INTERACTION_LAYER_FIXED_CLASS = 'yolo-whiteboard-interaction-layer-fixed'
  * and opens its board, so the top handles keep off it (styles/cards/portal.css). */
 const INTERACTION_LAYER_PORTAL_CLASS =
   'yolo-whiteboard-interaction-layer-portal'
+/** On the layer while it is parked on a card the board's drawing shows —
+ * one with no element of its own under the pointer to show the grab cursor
+ * (`INTERACTION_GRAB_CLASS`). */
+const INTERACTION_LAYER_DRAWN_CLASS = 'yolo-whiteboard-interaction-layer-drawn'
+/** The layer's own cover over a drawn card, under its handles: what the
+ * pointer is on there, and so what shows it the hand (resize-handles.css). */
+const INTERACTION_GRAB_CLASS = 'yolo-whiteboard-interaction-grab'
 const RESIZER_CLASS = 'yolo-whiteboard-resizer'
 const CONNECTION_POINT_CLASS = 'yolo-whiteboard-connection-point'
 const MARQUEE_CLASS = 'yolo-whiteboard-marquee'
@@ -97,7 +106,8 @@ const MARQUEE_CLASS = 'yolo-whiteboard-marquee'
  * says it is a thing — and that its label is where it is picked up. */
 const GROUP_HINTED_CLASS = 'yolo-whiteboard-group-hinted'
 /** On the card the pointer is over — the same state that parks the handle
- * layer on it (`hoveredNodeId`), shown on the card itself. */
+ * layer on it (`hoveredNodeId`), on the card itself, for what it shows only
+ * then (a PDF card's page pill). */
 const CARD_HOVERED_CLASS = 'yolo-whiteboard-card-hovered'
 /** On a card while the pointer is over something in its content a click
  * opens — a comment dot on a PDF card not entered, a link into a PDF — or a
@@ -210,6 +220,9 @@ export type Interaction =
 export function buildInteractionLayer(doc: Document): HTMLElement {
   const interactionLayer = doc.createElement('div')
   interactionLayer.className = `${INTERACTION_LAYER_CLASS} ${INTERACTION_LAYER_HIDDEN_CLASS}`
+  const grab = doc.createElement('div')
+  grab.className = INTERACTION_GRAB_CLASS
+  interactionLayer.appendChild(grab)
   for (const handle of RESIZE_HANDLES) {
     const resizer = doc.createElement('div')
     resizer.className = RESIZER_CLASS
@@ -236,10 +249,10 @@ export function buildInteractionLayer(doc: Document): HTMLElement {
 /** Matched on the data attribute rather than on a class, because both
  * kinds of mounted node carry it (a card and a group frame) and every
  * gesture that asks "which node is this" means either. */
-/** A spread's title is as wide as its name and a sheet as big as its page:
- * neither is resized by hand. */
+/** A spread's title is as wide as its name, a sheet as big as its page and
+ * a collapsed group's box as big as its cells: none is resized by hand. */
 function isFixedSize(node: BoardNode | undefined): boolean {
-  return node?.type === 'pdf-page' || isSpreadTitle(node)
+  return node?.type === 'pdf-page' || isSpreadTitle(node) || isFolded(node)
 }
 
 export function nodeIdFromEventTarget(
@@ -256,10 +269,13 @@ export type InteractionControllerDeps = Readonly<{
   core: CanvasCore
   viewportEl: HTMLElement
   worldEl: HTMLElement
-  /** The element a pan captures the pointer on (see CameraController). */
+  /** The element every gesture holds the pointer on (./pointerHold.ts). */
   panCaptureEl: HTMLElement
   /** From `buildInteractionLayer`, already in the world layer. */
   interactionLayerEl: HTMLElement
+  /** Whether a node is shown by an element of its own, rather than by the
+   * board's drawing (canvas.ts's `shownByElement`). */
+  shownByElement: (id: NodeId) => boolean
   /** The connection preview path in the edges `<svg>`. */
   previewPathEl: SVGPathElement
   previewRunEls: ConnectGestureDeps['previewRunEls']
@@ -336,11 +352,13 @@ export type InteractionControllerDeps = Readonly<{
   overviewTitleLineAt: (
     point: Readonly<{ x: number; y: number }>,
   ) => NodeId | null
-  rebuildEdgesSvg: () => void
+  syncEdgesSvg: () => void
 }>
 
 export class InteractionController {
   private readonly core: CanvasCore
+  /** The one way any gesture here holds the pointer (./pointerHold.ts). */
+  private readonly holdPointer: HoldPointer
   /**
    * What the last press landed on — the only trustworthy answer to "what was
    * clicked" this canvas has.
@@ -395,6 +413,7 @@ export class InteractionController {
 
   constructor(private readonly deps: InteractionControllerDeps) {
     this.core = deps.core
+    this.holdPointer = holdPointerOn(deps.panCaptureEl)
     const begin = (interaction: Interaction) => {
       this.interaction = interaction
     }
@@ -411,7 +430,7 @@ export class InteractionController {
       queueContentSync: deps.queueContentSync,
       onLiveRectsChange: deps.onLiveRectsChange,
       followPdfLinkAt: (id, e) => deps.pdf.followPdfLinkAt(id, e),
-      rebuildEdgesSvg: deps.rebuildEdgesSvg,
+      syncEdgesSvg: deps.syncEdgesSvg,
       openOnSecondClick: (id) => {
         // Written into by a generation: the text is the stream's until it
         // settles, and a click is not asking to stop it.
@@ -423,6 +442,7 @@ export class InteractionController {
       getLayerNodeId,
       placeLayer: (rect) => this.placeInteractionLayer(rect),
       refreshLayer: () => this.refreshInteractionLayer(),
+      holdPointer: this.holdPointer,
     })
     this.connect = new ConnectGesture({
       core: deps.core,
@@ -436,10 +456,11 @@ export class InteractionController {
         deps.edges.endPlacement(card, anchor, page),
       ...deps.passageTargets,
       begin,
-      rebuildEdgesSvg: deps.rebuildEdgesSvg,
+      syncEdgesSvg: deps.syncEdgesSvg,
       enterEditMode: (id) => deps.editing.enterEditMode(id),
       clickCard: (id, wasSoleSelection, e) =>
         this.drag.clickCard(id, wasSoleSelection, e),
+      holdPointer: this.holdPointer,
     })
   }
 
@@ -491,6 +512,11 @@ export class InteractionController {
    * null (see `DragGestures`). */
   get liveNodeRects(): ReadonlyMap<NodeId, CardRect> | null {
     return this.drag.liveNodeRects
+  }
+
+  /** The group a drag in progress has lit (see `DragGestures`). */
+  get litGroup(): NodeId | null {
+    return this.drag.litGroup
   }
 
   /** A card was just mounted; if a drag is carrying it, it joins the drag
@@ -635,7 +661,9 @@ export class InteractionController {
         startPositions: new Map(),
         snapCandidates: [],
       }
-      this.deps.viewportEl.setPointerCapture(e.pointerId)
+      // Held by the closed hand from the press on: a card taken hold of is
+      // grabbed whether it is then moved or let go.
+      this.holdPointer(e.pointerId, 'grabbing')
       this.watchAutoPan(e)
       return
     }
@@ -705,7 +733,7 @@ export class InteractionController {
             },
     }
     this.autoPan = null
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    this.holdPointer(e.pointerId, 'grabbing')
     return true
   }
 
@@ -917,8 +945,12 @@ export class InteractionController {
       this.setHoveredNode(null)
       return
     }
+    // Its cover over a drawn card is the card, not the layer: what the
+    // pointer is over there is asked of the card as anywhere on it.
     const onLayer =
-      target !== null && target.closest(`.${INTERACTION_LAYER_CLASS}`) !== null
+      target !== null &&
+      !target.classList.contains(INTERACTION_GRAB_CLASS) &&
+      target.closest(`.${INTERACTION_LAYER_CLASS}`) !== null
     const nodeId = onLayer ? this.hoveredNodeId : this.nodeIdAtPointer(e)
     this.setHoveredNode(nodeId)
     if (nodeId !== null) {
@@ -1091,6 +1123,10 @@ export class InteractionController {
       INTERACTION_LAYER_PORTAL_CLASS,
       card !== null && isPortal(card),
     )
+    layer.classList.toggle(
+      INTERACTION_LAYER_DRAWN_CLASS,
+      next !== null && !this.deps.shownByElement(next),
+    )
     if (card) this.placeInteractionLayer(rectOfCard(card))
   }
 
@@ -1184,7 +1220,8 @@ export class InteractionController {
       startY: e.clientY,
       samples: [{ t: e.timeStamp, x: e.clientX, y: e.clientY }],
     }
-    this.deps.camera.beginPan(e.pointerId)
+    this.holdPointer(e.pointerId, 'grabbing')
+    this.deps.camera.beginPan()
   }
 
   /**
@@ -1207,7 +1244,7 @@ export class InteractionController {
       startY: e.clientY,
       historyKey: `portal-drag:${portalId}:${e.timeStamp}`,
     }
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    this.holdPointer(e.pointerId, 'grabbing')
     return true
   }
 
@@ -1388,7 +1425,7 @@ export class InteractionController {
       additive: e.shiftKey,
       baseIds: Array.from(this.core.getSelectedIds()),
     }
-    this.deps.viewportEl.setPointerCapture(e.pointerId)
+    this.holdPointer(e.pointerId, 'default')
     const doc = this.core.context.getDocument()
     const el = doc.createElement('div')
     el.className = MARQUEE_CLASS
@@ -1442,11 +1479,20 @@ export class InteractionController {
     this.core.setEdgeSelection([])
     // A card behind a portal is in the band if what shows of it is.
     const shown = []
+    const framed = new Set<NodeId>()
     for (const node of this.core.getBoard().nodes) {
       const part = shownPart(node, this.core.clipOf(node.id))
-      if (part) shown.push(part)
+      if (!part) continue
+      shown.push(part)
+      if ((node.type === 'group' && !isFolded(node)) || isPortal(node)) {
+        framed.add(node.id)
+      }
     }
-    const hits = nodesInMarquee(shown, marqueeRectFromPoints(worldA, worldB))
+    const hits = nodesInMarquee(
+      shown,
+      marqueeRectFromPoints(worldA, worldB),
+      (id) => framed.has(id),
+    )
     // Shift makes the band add rather than replace — a union, not a toggle:
     // dragging over something already selected must not deselect it, or a
     // second band drawn across the same area would undo the first.
@@ -1536,13 +1582,15 @@ export class InteractionController {
     return asElement(target)?.closest(`.${CARD_BODY_LIVE_CLASS}`) != null
   }
 
-  /** The group whose label this event landed on, or null for anything else. */
+  /** The group whose title this event landed on, or null for anything
+   * else. */
   private groupLabelIdFromEventTarget(
     target: EventTarget | null,
   ): NodeId | null {
     const el = asElement(target)
-    if (!el?.classList.contains(GROUP_LABEL_CLASS)) return null
-    return nodeIdFromEventTarget(el)
+    if (!el?.closest(`.${TITLE_CLASS}`)) return null
+    const id = nodeIdFromEventTarget(el)
+    return id !== null && this.core.getNode(id)?.type === 'group' ? id : null
   }
 }
 

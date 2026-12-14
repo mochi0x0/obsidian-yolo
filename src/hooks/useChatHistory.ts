@@ -10,18 +10,17 @@ import { usePlugin } from '../contexts/plugin-context'
 import { useSettings } from '../contexts/settings-context'
 import type { AutoPromotedTransportMode } from '../core/llm/requestTransport'
 import { promoteProviderTransportModeToObsidian } from '../core/llm/transportModePromotion'
+import { ChatManager } from '../database/json/chat/ChatManager'
 import { compactConversationMessagesForStorage } from '../database/json/chat/promptSnapshotStore'
 import { ChatConversationMetadata } from '../database/json/chat/types'
 import type { ChatConversationCliSession } from '../database/json/chat/types'
 import { lookupImageDataUrls } from '../database/local-cache/localCacheStore'
 import {
-  ChatConversationCompactionLike,
   ChatConversationCompactionState,
   ChatMessage,
   SerializedChatMessage,
   normalizeChatConversationCompactionState,
 } from '../types/chat'
-import { ConversationOverrideSettings } from '../types/conversation-settings.types'
 import type { ContentPart } from '../types/llm/request'
 import { Mentionable } from '../types/mentionable'
 import { ToolCallResponseStatus } from '../types/tool-call.types'
@@ -46,28 +45,38 @@ const CHAT_HISTORY_UPDATED_EVENT = 'yolo:chat-history-updated'
 
 export { getConversationDisplayTitle, isUntitledConversationTitle }
 
+/**
+ * 对话在侧边栏里放到哪：哪个项目（null 为不在项目里）、是否置顶、排在哪
+ * （见 ChatConversation.sortKey）。不给 sortKey 时保留原来的位置。
+ */
+export type ConversationPlacement = {
+  projectId: string | null
+  isPinned: boolean
+  sortKey?: number
+}
+
+/**
+ * The conversation content a chat view saves along with its messages. An
+ * omitted field keeps what the file has. Preferences are not here: they
+ * belong to `ConversationPreferencesStore`, which writes them itself.
+ */
+export type ConversationContentFields = {
+  messageModelMap?: Record<string, string>
+  activeBranchByUserMessageId?: Record<string, string>
+  compaction?: ChatConversationCompactionState
+  assistantGroupBoundaryMessageIds?: string[]
+}
+
 type UseChatHistory = {
   createOrUpdateConversation: (
     id: string,
     messages: ChatMessage[],
-    overrides?: ConversationOverrideSettings | null,
-    conversationModelId?: string,
-    messageModelMap?: Record<string, string>,
-    activeBranchByUserMessageId?: Record<string, string>,
-    reasoningLevel?: string,
-    compaction?: ChatConversationCompactionState,
-    assistantGroupBoundaryMessageIds?: string[],
+    fields?: ConversationContentFields,
   ) => Promise<void> | undefined
   createOrUpdateConversationImmediately: (
     id: string,
     messages: ChatMessage[],
-    overrides?: ConversationOverrideSettings | null,
-    conversationModelId?: string,
-    messageModelMap?: Record<string, string>,
-    activeBranchByUserMessageId?: Record<string, string>,
-    reasoningLevel?: string,
-    compaction?: ChatConversationCompactionState,
-    assistantGroupBoundaryMessageIds?: string[],
+    fields?: ConversationContentFields,
     options?: { touchUpdatedAt?: boolean },
   ) => Promise<void>
   /**
@@ -84,24 +93,38 @@ type UseChatHistory = {
   createOrTouchCliConversation: (
     id: string,
     cliSession: ChatConversationCliSession,
-    overrides?: ConversationOverrideSettings | null,
   ) => Promise<void>
   deleteConversation: (id: string) => Promise<void>
   getChatMessagesById: (id: string) => Promise<ChatMessage[] | null>
   getConversationById: (id: string) => Promise<{
     messages: ChatMessage[]
-    overrides: ConversationOverrideSettings | null | undefined
-    assistantId?: string
-    conversationModelId?: string
     messageModelMap?: Record<string, string>
     activeBranchByUserMessageId?: Record<string, string>
     assistantGroupBoundaryMessageIds?: string[]
-    reasoningLevel?: string
     compaction?: ChatConversationCompactionState
     cliSession?: ChatConversationCliSession
+    projectId?: string
   } | null>
   updateConversationTitle: (id: string, title: string) => Promise<void>
   toggleConversationPinned: (id: string) => Promise<void>
+  /**
+   * 把对话放进项目（或用 null 移出）。只写这一个字段，不动 updatedAt——
+   * 归属变化不是对话内容的变化。对话行还不存在时返回 false，由调用方稍后重试。
+   */
+  setConversationProject: (
+    id: string,
+    projectId: string | null,
+  ) => Promise<boolean>
+  /** 删除项目时调用：清掉所有属于它的对话的 projectId，对话回到「最近」。 */
+  clearConversationsProject: (projectId: string) => Promise<void>
+  /**
+   * 侧边栏里把对话拖到某个列表的某个位置：所属项目、是否置顶、位置在一次
+   * 写入里改完（见 ConversationPlacement）。同样不动 updatedAt。
+   */
+  placeConversation: (
+    id: string,
+    placement: ConversationPlacement,
+  ) => Promise<void>
   generateConversationTitle: (
     id: string,
     messages: ChatMessage[],
@@ -118,7 +141,10 @@ export function useChatHistory(): UseChatHistory {
   const { settings, setSettings } = useSettings()
   const { language } = useLanguage()
   const chatManager = useChatManager()
+  const preferencesStore = plugin.getConversationPreferencesStore()
   const [chatList, setChatList] = useState<ChatConversationMetadata[]>([])
+  const chatListRef = useRef(chatList)
+  chatListRef.current = chatList
   const titleGenerationInFlightRef = useRef<Set<string>>(new Set())
   const titleGenerationCooldownUntilRef = useRef<Map<string, number>>(new Map())
   const settingsRef = useRef(settings)
@@ -169,122 +195,113 @@ export function useChatHistory(): UseChatHistory {
     async (
       id: string,
       messages: ChatMessage[],
-      overrides?: ConversationOverrideSettings | null,
-      conversationModelId?: string,
-      messageModelMap?: Record<string, string>,
-      activeBranchByUserMessageId?: Record<string, string>,
-      reasoningLevel?: string,
-      compaction?: ChatConversationCompactionLike | null,
-      assistantGroupBoundaryMessageIds?: string[],
+      {
+        messageModelMap,
+        activeBranchByUserMessageId,
+        compaction,
+        assistantGroupBoundaryMessageIds,
+      }: ConversationContentFields = {},
       options?: { touchUpdatedAt?: boolean },
     ): Promise<void> => {
       const serializedMessages = messages.map(serializeChatMessage)
-      const existingConversation = await chatManager.findById(id)
-      // 「一条消息都没有」不等于「这个会话不该存在」：从未发过消息的新会话不建行，
-      // 但已存在的会话被清空后仍然是同一个会话，必须把空消息写回去，否则重新加载
-      // 会把删掉的消息复活。判据是会话行在不在，不是消息数。
-      if (messages.length === 0 && !existingConversation) {
-        return
-      }
       const normalizedCompaction =
         normalizeChatConversationCompactionState(compaction)
-      const existingCompaction = normalizeChatConversationCompactionState(
-        existingConversation?.compaction,
-      )
-      const compactedMessages = await compactConversationMessagesForStorage({
-        app,
-        conversationId: id,
-        messages: serializedMessages,
-        previousMessages: existingConversation?.messages,
-        settings,
-      })
-
-      if (existingConversation) {
-        const nextOverrides =
-          overrides === undefined
-            ? (existingConversation.overrides ?? null)
-            : overrides
-        if (
-          isEqual(existingConversation.messages, compactedMessages) &&
-          isEqual(
-            existingConversation.overrides ?? null,
-            nextOverrides ?? null,
-          ) &&
-          existingConversation.conversationModelId === conversationModelId &&
-          isEqual(
-            existingConversation.messageModelMap ?? null,
-            messageModelMap ?? null,
-          ) &&
-          isEqual(
-            existingConversation.activeBranchByUserMessageId ?? null,
-            activeBranchByUserMessageId ?? null,
-          ) &&
-          isEqual(
-            existingConversation.assistantGroupBoundaryMessageIds ?? null,
-            assistantGroupBoundaryMessageIds ?? null,
-          ) &&
-          existingConversation.reasoningLevel === reasoningLevel &&
-          isEqual(existingCompaction, normalizedCompaction)
-        ) {
-          return
+      let written = false
+      await chatManager.mutateChat(id, async (existingConversation) => {
+        // 「一条消息都没有」不等于「这个会话不该存在」：从未发过消息的新会话不建行，
+        // 但已存在的会话被清空后仍然是同一个会话，必须把空消息写回去，否则重新加载
+        // 会把删掉的消息复活。判据是会话行在不在，不是消息数。
+        if (messages.length === 0 && !existingConversation) {
+          return null
         }
-        await chatManager.updateChat(
-          existingConversation.id,
-          {
-            messages: compactedMessages,
-            overrides:
-              overrides === undefined
-                ? (existingConversation.overrides ?? null)
-                : overrides,
-            conversationModelId:
-              conversationModelId === undefined
-                ? existingConversation.conversationModelId
-                : conversationModelId,
-            messageModelMap:
-              messageModelMap === undefined
-                ? existingConversation.messageModelMap
-                : messageModelMap,
-            activeBranchByUserMessageId:
-              activeBranchByUserMessageId === undefined
-                ? existingConversation.activeBranchByUserMessageId
-                : activeBranchByUserMessageId,
-            assistantGroupBoundaryMessageIds:
-              assistantGroupBoundaryMessageIds === undefined
-                ? existingConversation.assistantGroupBoundaryMessageIds
-                : assistantGroupBoundaryMessageIds,
-            reasoningLevel,
-            compaction:
-              compaction === undefined
-                ? existingCompaction
-                : normalizedCompaction,
-          },
-          options?.touchUpdatedAt === undefined
-            ? undefined
-            : { touchUpdatedAt: options.touchUpdatedAt },
+        const existingCompaction = normalizeChatConversationCompactionState(
+          existingConversation?.compaction,
         )
-      } else {
+        const compactedMessages = await compactConversationMessagesForStorage({
+          app,
+          conversationId: id,
+          messages: serializedMessages,
+          previousMessages: existingConversation?.messages,
+          settings,
+        })
+
+        if (existingConversation) {
+          if (
+            isEqual(existingConversation.messages, compactedMessages) &&
+            (messageModelMap === undefined ||
+              isEqual(
+                existingConversation.messageModelMap ?? null,
+                messageModelMap,
+              )) &&
+            (activeBranchByUserMessageId === undefined ||
+              isEqual(
+                existingConversation.activeBranchByUserMessageId ?? null,
+                activeBranchByUserMessageId,
+              )) &&
+            (assistantGroupBoundaryMessageIds === undefined ||
+              isEqual(
+                existingConversation.assistantGroupBoundaryMessageIds ?? null,
+                assistantGroupBoundaryMessageIds,
+              )) &&
+            (compaction === undefined ||
+              isEqual(existingCompaction, normalizedCompaction))
+          ) {
+            return null
+          }
+          written = true
+          return ChatManager.applyUpdates(
+            existingConversation,
+            {
+              messages: compactedMessages,
+              messageModelMap:
+                messageModelMap === undefined
+                  ? existingConversation.messageModelMap
+                  : messageModelMap,
+              activeBranchByUserMessageId:
+                activeBranchByUserMessageId === undefined
+                  ? existingConversation.activeBranchByUserMessageId
+                  : activeBranchByUserMessageId,
+              assistantGroupBoundaryMessageIds:
+                assistantGroupBoundaryMessageIds === undefined
+                  ? existingConversation.assistantGroupBoundaryMessageIds
+                  : assistantGroupBoundaryMessageIds,
+              compaction:
+                compaction === undefined
+                  ? existingCompaction
+                  : normalizedCompaction,
+            },
+            options?.touchUpdatedAt === undefined
+              ? undefined
+              : { touchUpdatedAt: options.touchUpdatedAt },
+          )
+        }
+        written = true
         // 默认写空串 sentinel，待首条用户消息保存后由对话命名模型自动改名；
         // 仍未命名时由显示层按当前语言渲染本地化文案
-        const defaultTitle = DEFAULT_UNTITLED_CONVERSATION_TITLE
-
-        await chatManager.createChat({
+        return ChatManager.newChat({
+          ...preferencesStore.fileFields(id),
           id,
-          title: defaultTitle,
+          title: DEFAULT_UNTITLED_CONVERSATION_TITLE,
           messages: compactedMessages,
-          overrides: overrides ?? null,
-          conversationModelId,
           messageModelMap,
           activeBranchByUserMessageId,
           assistantGroupBoundaryMessageIds,
-          reasoningLevel,
           compaction: normalizedCompaction,
         })
-      }
+      })
+      if (!written) return
 
       emitChatHistoryUpdated()
       await fetchChatList()
     },
-    [app, chatManager, emitChatHistoryUpdated, fetchChatList, settings],
+    [
+      app,
+      chatManager,
+      emitChatHistoryUpdated,
+      fetchChatList,
+      preferencesStore,
+      settings,
+    ],
   )
 
   const debouncedCreateOrUpdateConversation = useMemo(
@@ -306,25 +323,9 @@ export function useChatHistory(): UseChatHistory {
     (
       id: string,
       messages: ChatMessage[],
-      overrides?: ConversationOverrideSettings | null,
-      conversationModelId?: string,
-      messageModelMap?: Record<string, string>,
-      activeBranchByUserMessageId?: Record<string, string>,
-      reasoningLevel?: string,
-      compaction?: ChatConversationCompactionState,
-      assistantGroupBoundaryMessageIds?: string[],
+      fields?: ConversationContentFields,
     ): Promise<void> | undefined =>
-      debouncedCreateOrUpdateConversation(
-        id,
-        messages,
-        overrides,
-        conversationModelId,
-        messageModelMap,
-        activeBranchByUserMessageId,
-        reasoningLevel,
-        compaction,
-        assistantGroupBoundaryMessageIds,
-      ),
+      debouncedCreateOrUpdateConversation(id, messages, fields),
     [debouncedCreateOrUpdateConversation],
   )
 
@@ -332,28 +333,11 @@ export function useChatHistory(): UseChatHistory {
     async (
       id: string,
       messages: ChatMessage[],
-      overrides?: ConversationOverrideSettings | null,
-      conversationModelId?: string,
-      messageModelMap?: Record<string, string>,
-      activeBranchByUserMessageId?: Record<string, string>,
-      reasoningLevel?: string,
-      compaction?: ChatConversationCompactionState,
-      assistantGroupBoundaryMessageIds?: string[],
+      fields?: ConversationContentFields,
       options?: { touchUpdatedAt?: boolean },
     ): Promise<void> => {
       debouncedCreateOrUpdateConversation.cancel()
-      await persistConversationInternal(
-        id,
-        messages,
-        overrides,
-        conversationModelId,
-        messageModelMap,
-        activeBranchByUserMessageId,
-        reasoningLevel,
-        compaction,
-        assistantGroupBoundaryMessageIds,
-        options,
-      )
+      await persistConversationInternal(id, messages, fields, options)
     },
     [debouncedCreateOrUpdateConversation, persistConversationInternal],
   )
@@ -363,37 +347,43 @@ export function useChatHistory(): UseChatHistory {
       id: string,
       activeBranchByUserMessageId: ReadonlyMap<string, string>,
     ): Promise<void> => {
-      const existingConversation = await chatManager.findById(id)
-      // 会话行还没建立时无事可做：分支选择留在内存里，下一次完整持久化会
-      // 连同 messages 一起写出去。
-      if (!existingConversation) {
-        return
-      }
-      // 与完整持久化同一套裁剪规则，只是按数据库行里的 user 消息判定——
-      // 这次写入的对象就是这一行，能被它引用的键也只有它自己的消息。
-      const validUserMessageIds = new Set(
-        existingConversation.messages
-          .filter((message) => message.role === 'user')
-          .map((message) => message.id),
-      )
-      const entries = Array.from(activeBranchByUserMessageId.entries()).filter(
-        ([userMessageId, branchId]) =>
-          validUserMessageIds.has(userMessageId) && branchId.trim().length > 0,
-      )
-      const nextActiveBranchByUserMessageId =
-        entries.length > 0 ? Object.fromEntries(entries) : undefined
-      if (
-        isEqual(
-          existingConversation.activeBranchByUserMessageId ?? null,
-          nextActiveBranchByUserMessageId ?? null,
+      let written = false
+      await chatManager.mutateChat(id, (existingConversation) => {
+        // 会话行还没建立时无事可做：分支选择留在内存里，下一次完整持久化会
+        // 连同 messages 一起写出去。
+        if (!existingConversation) {
+          return null
+        }
+        // 与完整持久化同一套裁剪规则，只是按数据库行里的 user 消息判定——
+        // 这次写入的对象就是这一行，能被它引用的键也只有它自己的消息。
+        const validUserMessageIds = new Set(
+          existingConversation.messages
+            .filter((message) => message.role === 'user')
+            .map((message) => message.id),
         )
-      ) {
-        return
-      }
-
-      await chatManager.updateChat(id, {
-        activeBranchByUserMessageId: nextActiveBranchByUserMessageId,
+        const entries = Array.from(
+          activeBranchByUserMessageId.entries(),
+        ).filter(
+          ([userMessageId, branchId]) =>
+            validUserMessageIds.has(userMessageId) &&
+            branchId.trim().length > 0,
+        )
+        const nextActiveBranchByUserMessageId =
+          entries.length > 0 ? Object.fromEntries(entries) : undefined
+        if (
+          isEqual(
+            existingConversation.activeBranchByUserMessageId ?? null,
+            nextActiveBranchByUserMessageId ?? null,
+          )
+        ) {
+          return null
+        }
+        written = true
+        return ChatManager.applyUpdates(existingConversation, {
+          activeBranchByUserMessageId: nextActiveBranchByUserMessageId,
+        })
       })
+      if (!written) return
       emitChatHistoryUpdated()
       await fetchChatList()
     },
@@ -404,35 +394,38 @@ export function useChatHistory(): UseChatHistory {
     async (
       id: string,
       cliSession: ChatConversationCliSession,
-      overrides?: ConversationOverrideSettings | null,
     ): Promise<void> => {
-      const existingConversation = await chatManager.findById(id)
-      if (existingConversation) {
-        await chatManager.updateChat(id, {
-          cliSession,
-          ...(overrides !== undefined ? { overrides } : {}),
-        })
-      } else {
-        await chatManager.createChat({
-          id,
-          title: DEFAULT_UNTITLED_CONVERSATION_TITLE,
-          messages: [],
-          cliSession,
-          ...(overrides !== undefined ? { overrides } : {}),
-        })
-      }
+      await chatManager.mutateChat(id, (existingConversation) =>
+        existingConversation
+          ? ChatManager.applyUpdates(existingConversation, { cliSession })
+          : ChatManager.newChat({
+              ...preferencesStore.fileFields(id),
+              id,
+              title: DEFAULT_UNTITLED_CONVERSATION_TITLE,
+              messages: [],
+              cliSession,
+            }),
+      )
       emitChatHistoryUpdated()
       await fetchChatList()
     },
-    [chatManager, emitChatHistoryUpdated, fetchChatList],
+    [chatManager, emitChatHistoryUpdated, fetchChatList, preferencesStore],
   )
 
   const deleteConversation = useCallback(
     async (id: string): Promise<void> => {
-      await chatManager.deleteChat(id)
-      plugin.getAgentService().dropConversation(id)
-      emitChatHistoryUpdated()
-      await fetchChatList()
+      // 先改列表，并且在第一个 await 之前：删除要读写文件并重建会话索引，等它
+      // 返回列表才变的话，侧边栏的动画会跟不上这一下点击。没删成时下面重读
+      // 列表，它又回来
+      setChatList((prev) => prev.filter((chat) => chat.id !== id))
+      try {
+        await chatManager.deleteChat(id)
+        plugin.getAgentService().dropConversation(id)
+        plugin.getConversationPreferencesStore().drop(id)
+      } finally {
+        emitChatHistoryUpdated()
+        await fetchChatList()
+      }
     },
     [chatManager, plugin, emitChatHistoryUpdated, fetchChatList],
   )
@@ -457,15 +450,12 @@ export function useChatHistory(): UseChatHistory {
       id: string,
     ): Promise<{
       messages: ChatMessage[]
-      overrides: ConversationOverrideSettings | null | undefined
-      assistantId?: string
-      conversationModelId?: string
       messageModelMap?: Record<string, string>
       activeBranchByUserMessageId?: Record<string, string>
       assistantGroupBoundaryMessageIds?: string[]
-      reasoningLevel?: string
       compaction?: ChatConversationCompactionState
       cliSession?: ChatConversationCliSession
+      projectId?: string
     } | null> => {
       const conversation = await chatManager.findById(id)
       if (!conversation) return null
@@ -475,18 +465,15 @@ export function useChatHistory(): UseChatHistory {
       await hydrateImageCacheRefs(messages, app)
       return {
         messages,
-        overrides: conversation.overrides,
-        assistantId: conversation.assistantId,
-        conversationModelId: conversation.conversationModelId,
         messageModelMap: conversation.messageModelMap,
         activeBranchByUserMessageId: conversation.activeBranchByUserMessageId,
         assistantGroupBoundaryMessageIds:
           conversation.assistantGroupBoundaryMessageIds,
-        reasoningLevel: conversation.reasoningLevel,
         compaction: normalizeChatConversationCompactionState(
           conversation.compaction,
         ),
         cliSession: conversation.cliSession,
+        projectId: conversation.projectId,
       }
     },
     [chatManager, app],
@@ -497,9 +484,11 @@ export function useChatHistory(): UseChatHistory {
       if (title.length === 0) {
         throw new Error('Chat title cannot be empty')
       }
-      const updatedConversation = await chatManager.updateChat(id, {
-        title,
-      })
+      const updatedConversation = await chatManager.updateChat(
+        id,
+        { title },
+        { touchUpdatedAt: false },
+      )
       if (!updatedConversation) {
         throw new Error('Conversation not found')
       }
@@ -511,31 +500,114 @@ export function useChatHistory(): UseChatHistory {
 
   const toggleConversationPinned = useCallback(
     async (id: string): Promise<void> => {
-      const conversation = await chatManager.findById(id)
+      const conversation = chatListRef.current.find((chat) => chat.id === id)
       if (!conversation) {
         throw new Error('Conversation not found')
       }
       const isPinned = !conversation.isPinned
-      const pinnedAt = isPinned ? Date.now() : undefined
-      setChatList((prev) => {
-        const now = Date.now()
-        return prev.map((chat) =>
+      const now = Date.now()
+      const pinnedAt = isPinned ? now : undefined
+      // 置顶和取消置顶都落到新所在那一组的最上面
+      const sortKey = now
+      // 先改列表，并且在第一个 await 之前：侧边栏在同一帧提交并放出动画
+      setChatList((prev) =>
+        prev.map((chat) =>
           chat.id === id
             ? {
                 ...chat,
                 isPinned,
                 pinnedAt,
-                updatedAt: now,
+                sortKey,
               }
             : chat,
-        )
-      })
+        ),
+      )
       try {
-        await chatManager.updateChat(conversation.id, {
-          isPinned,
-          pinnedAt,
-        })
+        await chatManager.updateChat(
+          id,
+          { isPinned, pinnedAt, sortKey },
+          { touchUpdatedAt: false },
+        )
       } finally {
+        emitChatHistoryUpdated()
+        await fetchChatList()
+      }
+    },
+    [chatManager, emitChatHistoryUpdated, fetchChatList],
+  )
+
+  const setConversationProject = useCallback(
+    async (id: string, projectId: string | null): Promise<boolean> => {
+      // 先改列表，并且在第一个 await 之前：侧边栏拖进项目时在松手的同一帧
+      // 提交（flushSync），对话要在那一帧就离开原来的列表
+      setChatList((prev) =>
+        prev.map((chat) =>
+          chat.id === id
+            ? { ...chat, projectId: projectId ?? undefined }
+            : chat,
+        ),
+      )
+      const conversation = await chatManager.updateChat(
+        id,
+        { projectId: projectId ?? undefined },
+        { touchUpdatedAt: false },
+      )
+      if (!conversation) {
+        await fetchChatList()
+        return false
+      }
+      emitChatHistoryUpdated()
+      await fetchChatList()
+      return true
+    },
+    [chatManager, emitChatHistoryUpdated, fetchChatList],
+  )
+
+  const placeConversation = useCallback(
+    async (id: string, placement: ConversationPlacement): Promise<void> => {
+      const current = chatListRef.current.find((chat) => chat.id === id)
+      const pinnedAt =
+        placement.isPinned === Boolean(current?.isPinned)
+          ? current?.pinnedAt
+          : placement.isPinned
+            ? Date.now()
+            : undefined
+      const updates = {
+        projectId: placement.projectId ?? undefined,
+        isPinned: placement.isPinned,
+        pinnedAt,
+        ...(placement.sortKey === undefined
+          ? {}
+          : { sortKey: placement.sortKey }),
+      }
+      // 先改列表，并且在第一个 await 之前：侧边栏松手时在同一帧提交
+      // （flushSync），对话要在那一帧就出现在新位置
+      setChatList((prev) =>
+        prev.map((chat) => (chat.id === id ? { ...chat, ...updates } : chat)),
+      )
+      try {
+        await chatManager.updateChat(id, updates, { touchUpdatedAt: false })
+      } finally {
+        emitChatHistoryUpdated()
+        await fetchChatList()
+      }
+    },
+    [chatManager, emitChatHistoryUpdated, fetchChatList],
+  )
+
+  const clearConversationsProject = useCallback(
+    async (projectId: string): Promise<void> => {
+      const members = (await chatManager.listChats()).filter(
+        (chat) => chat.projectId === projectId,
+      )
+      for (const member of members) {
+        await chatManager.updateChat(
+          member.id,
+          { projectId: undefined },
+          { touchUpdatedAt: false },
+        )
+      }
+      if (members.length > 0) {
         emitChatHistoryUpdated()
         await fetchChatList()
       }
@@ -554,6 +626,7 @@ export function useChatHistory(): UseChatHistory {
       const force = options?.force === true
       const logTitleEvent = (
         reason:
+          | 'disabled'
           | 'cooldown_active'
           | 'in_flight'
           | 'conversation_missing'
@@ -566,6 +639,13 @@ export function useChatHistory(): UseChatHistory {
           reason,
           force,
         })
+      }
+
+      // Turning auto naming off stops the automatic attempts only; an explicit
+      // retry (`force`) is the user asking for a title.
+      if (!force && settings.chatOptions.autoTitleEnabled === false) {
+        logTitleEvent('disabled')
+        return null
       }
 
       const cooldownUntil = titleGenerationCooldownUntilRef.current.get(id) ?? 0
@@ -647,19 +727,23 @@ export function useChatHistory(): UseChatHistory {
         }
         titleGenerationCooldownUntilRef.current.delete(id)
 
-        // 再次检查标题是否仍为默认标题，避免竞态条件
-        const currentConversation = await chatManager.findById(id)
-        if (
-          currentConversation &&
-          (force || isUntitledConversationTitle(currentConversation.title))
-        ) {
-          await chatManager.updateChat(
-            id,
+        // 写入时再查一次标题是否仍为默认标题：生成期间用户可能已手动改名
+        let renamed = false
+        await chatManager.mutateChat(id, (currentConversation) => {
+          if (
+            !currentConversation ||
+            !(force || isUntitledConversationTitle(currentConversation.title))
+          ) {
+            return null
+          }
+          renamed = true
+          return ChatManager.applyUpdates(
+            currentConversation,
             { title: result.title },
-            {
-              touchUpdatedAt: false,
-            },
+            { touchUpdatedAt: false },
           )
+        })
+        if (renamed) {
           emitChatHistoryUpdated()
           await fetchChatList()
           return result.title
@@ -689,6 +773,9 @@ export function useChatHistory(): UseChatHistory {
     getConversationById,
     updateConversationTitle,
     toggleConversationPinned,
+    setConversationProject,
+    clearConversationsProject,
+    placeConversation,
     generateConversationTitle,
     chatList,
   }
@@ -709,6 +796,7 @@ const serializeChatMessage = (message: ChatMessage): SerializedChatMessage => {
         reasoningLevel: message.reasoningLevel,
         timeContext: message.timeContext,
         injectedContext: message.injectedContext,
+        deliveredMidTurn: message.deliveredMidTurn,
       }
     case 'assistant':
       return {
@@ -754,6 +842,7 @@ const deserializeChatMessage = (
         reasoningLevel: message.reasoningLevel,
         timeContext: message.timeContext,
         injectedContext: message.injectedContext,
+        deliveredMidTurn: message.deliveredMidTurn,
       }
     }
     case 'assistant':

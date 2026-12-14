@@ -62,8 +62,8 @@ import {
   classifyBashCommandSafety,
   isBlockedByCommandPrefix,
 } from './bash/command-classifier'
+import { type AgentRunKind, isToolBlockedForRunKind } from './run-kind'
 import type { SubagentParentContext } from './subagent/parent-context'
-import { isSubagentBlockedToolName } from './subagent/tool-filter'
 import {
   LOAD_TOOL_SCHEMAS_RESULT_TOOL,
   extractLoadedDeferredToolNames,
@@ -286,10 +286,11 @@ export class AgentToolGateway {
   private readonly allowedSkillPaths?: readonly string[]
   private readonly apiType?: LLMProviderApiType | null
   private readonly subagentParentContext?: SubagentParentContext
-  private readonly isSubagentChildRun: boolean
+  private readonly runKind: AgentRunKind['kind']
   private readonly toolApprovalConversationId?: string
   private readonly blockedCommandPrefixes: readonly string[] | null
-  private readonly bypassToolApproval: boolean
+  /** Asked at each decision; see `AgentRuntimeRunInput.isToolApprovalBypassed`. */
+  private readonly isToolApprovalBypassed: () => boolean
   private readonly bashReadOnly: boolean
   private readonly moduleToolApprovalPolicies?: ReadonlyMap<string, boolean>
   /**
@@ -323,10 +324,11 @@ export class AgentToolGateway {
       allowedSkillPaths?: string[]
       apiType?: LLMProviderApiType | null
       subagentParentContext?: SubagentParentContext
-      isSubagentChildRun?: boolean
+      /** Blocks the tools this kind of run may never call (see `run-kind.ts`). Defaults to `chat`. */
+      runKind?: AgentRunKind
       toolApprovalConversationId?: string
       blockedCommandPrefixes?: string[]
-      bypassToolApproval?: boolean
+      isToolApprovalBypassed?: () => boolean
       bashReadOnly?: boolean
       moduleToolApprovalPolicies?: ReadonlyMap<string, boolean>
       capabilityOverrides?: ChatModeCapabilityOverrides
@@ -346,10 +348,11 @@ export class AgentToolGateway {
     this.allowedSkillPaths = options?.allowedSkillPaths
     this.apiType = options?.apiType
     this.subagentParentContext = options?.subagentParentContext
-    this.isSubagentChildRun = options?.isSubagentChildRun ?? false
+    this.runKind = options?.runKind?.kind ?? 'chat'
     this.toolApprovalConversationId = options?.toolApprovalConversationId
     this.blockedCommandPrefixes = options?.blockedCommandPrefixes ?? null
-    this.bypassToolApproval = options?.bypassToolApproval ?? false
+    this.isToolApprovalBypassed =
+      options?.isToolApprovalBypassed ?? (() => false)
     this.bashReadOnly = options?.bashReadOnly ?? false
     this.moduleToolApprovalPolicies = options?.moduleToolApprovalPolicies
     this.capabilityOverrides = options?.capabilityOverrides
@@ -503,6 +506,7 @@ export class AgentToolGateway {
     const exemptPaths = buildScopeExemptPathSet({
       allowedSkillPaths: this.allowedSkillPaths,
       settings: this.mcpManager.getSettingsSnapshot(),
+      workspaceScope: this.workspaceScope,
     })
     try {
       const parsed = parseToolName(request.name)
@@ -950,7 +954,7 @@ export class AgentToolGateway {
     const outsideVaultPath = request.metadata?.outsideVaultPath
     if (
       outsideVaultPath !== undefined &&
-      !this.bypassToolApproval &&
+      !this.isToolApprovalBypassed() &&
       !this.mcpManager.isExecutionAllowanceGranted(
         OUTSIDE_VAULT_ALLOWANCE_KEY,
         this.toolApprovalConversationId ?? conversationId,
@@ -975,7 +979,7 @@ export class AgentToolGateway {
     // Module chat mode tools carry a persisted approval policy fixed at
     // creation time (see `attachChatModeSnapshot`). It fully replaces
     // the normal approval resolution below — in particular it is NOT
-    // affected by `bypassToolApproval` (YOLO) or the mcpManager "always
+    // affected by `isToolApprovalBypassed` (YOLO) or the mcpManager "always
     // allow this conversation" list, which only `shouldAutoExecuteTool`
     // consults. This is what makes `requiresApproval: true` an unconditional
     // per-call confirmation gate.
@@ -1651,12 +1655,12 @@ export class AgentToolGateway {
   }
 
   /**
-   * The bash tool's effective approval tier for this run. `bypassToolApproval`
-   * (the conversation-wide YOLO switch) always wins over the per-tool
+   * The bash tool's effective approval tier for this call. YOLO (the
+   * conversation's trust profile, read now) always wins over the per-tool
    * setting, same as every other tool.
    */
   private resolveApprovalMode(toolName: string): AssistantToolApprovalMode {
-    if (this.bypassToolApproval) return 'full_access'
+    if (this.isToolApprovalBypassed()) return 'full_access'
     return getAssistantToolApprovalMode(
       {
         toolPreferences: this.toolPreferences,
@@ -1772,7 +1776,7 @@ export class AgentToolGateway {
   }
 
   private shouldUseFsEditReview(toolName: string): boolean {
-    if (this.bypassToolApproval) {
+    if (this.isToolApprovalBypassed()) {
       return false
     }
     try {
@@ -1798,7 +1802,7 @@ export class AgentToolGateway {
   }
 
   private isToolAllowed(toolName: string): boolean {
-    if (this.isSubagentChildRun && isSubagentBlockedToolName(toolName)) {
+    if (isToolBlockedForRunKind(this.runKind, toolName)) {
       return false
     }
     if (isLoadToolSchemasToolName(toolName)) {

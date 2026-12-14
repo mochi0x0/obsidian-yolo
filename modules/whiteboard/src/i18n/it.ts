@@ -17,18 +17,18 @@ export const it = {
   tools: {
     label: 'Set lavagna',
     description:
-      'Crea lavagne YOLO e modificane schede, collegamenti e gruppi.',
+      'Crea lavagne YOLO e modificane testi, schede, collegamenti e gruppi.',
   },
   menu: {
     exportBoard: 'Esporta lavagna…',
     exportSelection: 'Esporta selezione…',
     newWhiteboard: 'Nuova lavagna YOLO',
     importCanvas: 'Importa come lavagna YOLO',
-    newCard: 'Nuova scheda',
+    newCard: 'Nuova scheda di testo',
     newText: 'Nuovo testo',
-    convertToNote: 'Converti in nota',
+    convertToNote: 'Salva come nota',
     convertToText: 'Converti in testo',
-    convertToCard: 'Converti in scheda',
+    convertToCard: 'Converti in scheda di testo',
     deleteCard: 'Elimina',
     deleteEdge: 'Elimina collegamento',
     arrowNone: 'Nessuna freccia',
@@ -76,7 +76,7 @@ export const it = {
   },
   cardMenu: {
     addText: 'Aggiungi testo',
-    newCard: 'Aggiungi scheda',
+    newCard: 'Aggiungi scheda di testo',
     addNote: 'Aggiungi nota',
     addMedia: 'Aggiungi file multimediale',
     addBoard: 'Aggiungi lavagna',
@@ -100,13 +100,16 @@ export const it = {
     tidy: 'Riordina',
     arrows: 'Frecce',
     edgeLabel: 'Etichetta',
-    wholeCard: 'Collega alla scheda intera',
-    wholeCardFrom: 'Origine: scheda intera',
-    wholeCardTo: 'Destinazione: scheda intera',
+    wholeCard: "Collega all'intero",
+    wholeCardFrom: "Origine: l'intero",
+    wholeCardTo: "Destinazione: l'intero",
     jumpToOtherEnd: "Vai all'altra estremità",
     openReader: 'Apri nel lettore',
     openSpread: 'Distribuisci le pagine',
     closeSpread: 'Riduci a lettore',
+    collapseGroup: 'Comprimi gruppo',
+    expandGroup: 'Espandi gruppo',
+    fitGroup: 'Adatta al contenuto',
   },
   color: {
     default: 'Nessun colore',
@@ -150,7 +153,7 @@ export const it = {
     exportCancelled: 'Esportazione annullata',
     exportNothing: 'Non c’è niente da esportare su questa lavagna.',
     exportBoardNotOpen: 'Apri la lavagna per esportarla.',
-    convertedToNote: 'Scheda salvata come {path}',
+    convertedToNote: 'Salvato come nota {path}',
     dropUnsupported:
       'Su una lavagna si possono trascinare solo note, PDF, immagini, audio, video e file HTML.',
     imported: 'Importato come {path}',
@@ -171,7 +174,7 @@ export const it = {
     },
     status: {
       preparing: 'Lettura della lavagna…',
-      reading: 'Lettura di {count} scheda/e…',
+      reading: 'Lettura di {count} elemento/i…',
       writing: 'Scrittura…',
     },
     stop: 'Ferma',
@@ -180,6 +183,14 @@ export const it = {
   pictureCache: {
     activity: 'Elaborazione della cache della lavagna',
   },
+  group: {
+    badge: 'Gruppo',
+    count: '{count} elementi',
+    countOne: '1 elemento',
+    dropInto: 'Sposta in {name}',
+    dropIntoUnnamed: 'Sposta nel gruppo',
+    dropOut: 'Togli dal gruppo',
+  },
   card: {
     missingFile: 'File mancante',
     missingFileHint:
@@ -187,6 +198,7 @@ export const it = {
     unsupportedFile: 'Non ancora visualizzabile',
     unsupportedFileHint: '"{path}" non ha ancora una scheda dedicata.',
     boardBadge: 'Lavagna',
+    pageBadge: 'Pagina',
     portalLoading: 'Apertura…',
     portalMissing: 'Lavagna mancante',
     portalMissingHint: 'Questo portale guarda in "{path}", che non esiste più.',
@@ -198,6 +210,14 @@ export const it = {
     linkNotWeb: 'Non è un indirizzo web',
     linkNotWebHint:
       'Si possono mostrare solo pagine http e https. Questa scheda punta a "{url}".',
+  },
+  find: {
+    open: 'Trova nella lavagna',
+    placeholder: 'Trova in questa lavagna…',
+    previous: 'Precedente (Maiusc+Invio)',
+    next: 'Successivo (Invio)',
+    close: 'Chiudi ricerca (Esc)',
+    noResults: 'Nessun risultato',
   },
   pdf: {
     loading: 'Apertura del PDF…',
@@ -251,7 +271,7 @@ export const it = {
     title: 'Impossibile leggere questa lavagna',
     hint: 'Il file non è stato interpretato correttamente. Non è stato modificato: correggilo fuori dalla lavagna e riaprilo.',
     createFailed: 'Impossibile creare una nuova lavagna.',
-    convertFailed: 'Impossibile convertire questa scheda in una nota.',
+    convertFailed: 'Impossibile salvare come nota.',
     createNoteFailed: 'Impossibile creare la nota.',
     dropFailed: 'Impossibile aggiungere alla lavagna il file trascinato.',
     pasteFailed: 'Impossibile aggiungere alla lavagna il file incollato.',

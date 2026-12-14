@@ -7,6 +7,8 @@ import type {
   CliConversationController,
   CliRuntimeScope,
 } from '../../core/cli-runtime'
+import { ConversationPreferencesStore } from '../../core/conversation/conversationPreferencesStore'
+import type { ChatManager } from '../../database/json/chat/ChatManager'
 import { SETTINGS_SCHEMA_VERSION } from '../../settings/schema/migrations'
 import { parseYoloSettings } from '../../settings/schema/settings'
 import type {
@@ -196,24 +198,26 @@ function createMockAgentService() {
 
 function createPreferencesController(conversationId: string) {
   const settings = parseYoloSettings({ version: SETTINGS_SCHEMA_VERSION })
-  return new ConversationPreferencesController(
+  const store = new ConversationPreferencesStore({
+    getSettings: () => settings,
+    setSettings: async () => true,
+    getChatManager: () =>
+      ({
+        findById: async () => null,
+        mutateChat: async () => null,
+      }) as unknown as ChatManager,
+  })
+  store.create(conversationId)
+  store.setModel(conversationId, 'model-1')
+  const preferencesController = new ConversationPreferencesController(
     conversationId,
     {
-      conversationModelId: 'model-1',
-      conversationAssistantId: 'assistant-1',
-      reasoningLevel: 'off',
-      chatMode: 'agent',
-      persistedChatMode: 'agent',
-      yoloEnabled: false,
-      conversationOverrides: null,
-    },
-    {
+      store,
       getSettings: () => settings,
-      getReasoningLevelForModelId: () => 'off',
-      persistPreferredAssistantId: () => undefined,
-      persistPreferredChatMode: () => undefined,
+      getModuleChatModes: () => [],
     },
   )
+  return { preferencesController, preferencesStore: store }
 }
 
 function createDeps(agentService: ReturnType<typeof createMockAgentService>) {
@@ -226,6 +230,7 @@ function createDeps(agentService: ReturnType<typeof createMockAgentService>) {
   const getRequestContextBuilder = jest.fn(() => ({ compileUserMessagePrompt }))
   const runConversation = jest.fn()
   const abortConversationRun = jest.fn()
+  const abortConversationSubagents = jest.fn()
   const compactConversation = jest.fn(
     async (
       _messages: ChatMessage[],
@@ -245,10 +250,10 @@ function createDeps(agentService: ReturnType<typeof createMockAgentService>) {
     createOrUpdateConversation,
     createOrUpdateConversationImmediately,
     updateConversationTitle,
-    chatModeForSave: (mode) => mode,
     getRequestContextBuilder,
     runConversation,
     abortConversationRun,
+    abortConversationSubagents,
     compactConversation,
     generateConversationTitle,
     forceScrollToBottom,
@@ -264,6 +269,7 @@ function createDeps(agentService: ReturnType<typeof createMockAgentService>) {
     compileUserMessagePrompt,
     runConversation,
     abortConversationRun,
+    abortConversationSubagents,
     compactConversation,
     generateConversationTitle,
     forceScrollToBottom,
@@ -277,7 +283,8 @@ function createController(
   initialMessages: ChatMessage[] = [],
 ) {
   const agentService = createMockAgentService()
-  const preferencesController = createPreferencesController(conversationId)
+  const { preferencesController, preferencesStore } =
+    createPreferencesController(conversationId)
   const { deps, ...mocks } = createDeps(agentService)
   const controller = new ChatSessionController(
     conversationId,
@@ -293,12 +300,36 @@ function createController(
     preferencesController,
     deps,
   )
-  return { controller, preferencesController, agentService, ...mocks }
+  return {
+    controller,
+    preferencesController,
+    preferencesStore,
+    agentService,
+    ...mocks,
+  }
 }
 
 describe('ChatSessionController', () => {
   afterEach(() => {
     jest.clearAllMocks()
+  })
+
+  it('points the preferences at a conversation the moment it switches to it, so a command issued right after lands there', () => {
+    const { controller, preferencesController, preferencesStore } =
+      createController('c1')
+    preferencesController.connect()
+    preferencesStore.create('c2')
+
+    // "New chat with this agent": the switch and the command run back to
+    // back, before the view renders again.
+    controller.setCurrentConversationId('c2')
+    preferencesController.setModel('model-2')
+
+    expect(preferencesStore.get('c2')?.modelId).toBe('model-2')
+    expect(preferencesStore.get('c1')?.modelId).toBe('model-1')
+    expect(preferencesController.getSnapshot().conversationModelId).toBe(
+      'model-2',
+    )
   })
 
   it('removes a historical user message, drops its per-message maps entries, and persists', async () => {
@@ -445,13 +476,6 @@ describe('ChatSessionController', () => {
     } = createController('c1', [user1, assistant1, user2, assistant2])
 
     const result = controller.branchFromAssistantGroup(['assistant-1'], {
-      nextOverrides: null,
-      nextChatMode: 'agent',
-      nextPersistedChatMode: 'agent',
-      nextYoloEnabled: false,
-      conversationAssistantId: 'assistant-1',
-      resolvedConversationModelId: 'model-1',
-      resolvedReasoningLevel: 'off',
       branchTitle: 'Source (copy)',
     })
 
@@ -490,13 +514,6 @@ describe('ChatSessionController', () => {
   it('branchFromAssistantGroup returns null when the target ids are not found', () => {
     const { controller } = createController('c1', [userMessage('user-1')])
     const result = controller.branchFromAssistantGroup(['missing'], {
-      nextOverrides: null,
-      nextChatMode: 'agent',
-      nextPersistedChatMode: 'agent',
-      nextYoloEnabled: false,
-      conversationAssistantId: 'assistant-1',
-      resolvedConversationModelId: 'model-1',
-      resolvedReasoningLevel: 'off',
       branchTitle: 'Source (copy)',
     })
     expect(result).toBeNull()
@@ -694,10 +711,12 @@ describe('ChatSessionController — submit/abortRun/compactContext/retry', () =>
     })
 
     it('falls through to a normal submit when the queue is idle', async () => {
-      const { controller, agentService, runConversation } = createController(
-        'c1',
-        [],
-      )
+      const {
+        controller,
+        agentService,
+        runConversation,
+        abortConversationSubagents,
+      } = createController('c1', [])
       agentService.enqueueUserMessage.mockReturnValueOnce('idle')
       const result = controller.submit({
         runtimeId: 'yolo',
@@ -708,6 +727,8 @@ describe('ChatSessionController — submit/abortRun/compactContext/retry', () =>
       expect(result.kind).toBe('submitted')
       await flushMicrotasks()
       expect(runConversation).toHaveBeenCalled()
+      // A new turn resets the run but leaves delegated subagents alone.
+      expect(abortConversationSubagents).not.toHaveBeenCalled()
       expect(controller.getSnapshot().chatMessages.map((m) => m.id)).toEqual([
         'draft-1',
       ])
@@ -814,11 +835,13 @@ describe('ChatSessionController — submit/abortRun/compactContext/retry', () =>
   })
 
   describe('abortRun', () => {
-    it('aborts the yolo run through the injected dep', () => {
-      const { controller, abortConversationRun } = createController('c1', [])
+    it('aborts the yolo run and its delegated subagents', () => {
+      const { controller, abortConversationRun, abortConversationSubagents } =
+        createController('c1', [])
       const result = controller.abortRun({ runtimeId: 'yolo' })
       expect(result).toEqual({ kind: 'yolo_aborted' })
       expect(abortConversationRun).toHaveBeenCalledWith('c1')
+      expect(abortConversationSubagents).toHaveBeenCalledWith('c1')
     })
 
     it('reports cli_unavailable with no ready CLI context', () => {

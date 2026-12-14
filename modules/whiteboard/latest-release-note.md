@@ -1,11 +1,21 @@
-## 0.0.8 Edge Jumping & New Board Folder 🧭
+## 0.1.1 Interactive Web Cards & Groups 🧩
 
-- Added a custom default folder for new whiteboards; left empty, it follows Obsidian's location for new notes. (#629)
-- Added "Go to other end" for whiteboard edges, to jump back and forth between an annotation and its source passage. (#627)
+- Whiteboard adds interactive web cards: the Agent can create Canvas/Artifact-style interactive page cards on its own.
+- Improved the implementation and interaction logic of groups.
+- Smoother card appear/disappear animations when expanding or collapsing groups.
+- Improved whiteboard animations and performance on large whiteboards.
+- Improved the expand/collapse effect of PDF cards.
+- Improved how PDF cards look during fast zooming.
+- Improved the Agent's ability to recognize PDF cards.
 
 ---
 
-## 0.0.8 连线跳转与新建目录 🧭
+## 0.1.1 互动网页卡片与分组 🧩
 
-- 新建白板支持自定义默认目录，留空时跟随 Obsidian 新建笔记位置。（#629）
-- 白板连线支持「跳到另一端」，可在批注与原文段落之间来回跳转。（#627）
+- 白板新增互动网页卡片：Agent 可自主创建类 Canvas/Artifact 的可互动页面卡片。
+- 优化「分组」的实现与交互逻辑。
+- 优化分组展开/收起时卡片出现与消失的动画。
+- 优化白板动画效果与大型白板性能。
+- 优化 PDF 卡片的展开/收起效果。
+- 优化 PDF 卡片在快速缩放时的视觉表现。
+- 优化 Agent 的 PDF 卡片识别能力。

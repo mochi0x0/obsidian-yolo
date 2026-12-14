@@ -13,26 +13,12 @@
  * the name is never cut: the line is at least the node's width and as much
  * wider as the name needs, spilling past it. So the line, not the node, is
  * what wears the selection ring — a card's, since it is the whole document
- * being selected — and the border a pointed-at card gets. */
+ * being selected. */
 .yolo-whiteboard-card.yolo-whiteboard-spread-title,
-.yolo-whiteboard-card.yolo-whiteboard-spread-title.yolo-whiteboard-card-hovered,
 .yolo-whiteboard-card.yolo-whiteboard-spread-title.yolo-whiteboard-card-selected {
   border-color: transparent;
   background-color: transparent;
   box-shadow: none;
-}
-
-/* A card's hover border (card.css) is written with its selection and
- * editing exclusions, which outweigh the rule above: repeated at that
- * weight, for the title and a themed one. The line below carries the hover
- * instead. */
-.yolo-whiteboard-card.yolo-whiteboard-spread-title.yolo-whiteboard-card-hovered:not(
-    .yolo-whiteboard-card-selected
-  ):not(.yolo-whiteboard-card-editing),
-.yolo-whiteboard-card.yolo-whiteboard-spread-title.yolo-whiteboard-themed.yolo-whiteboard-card-hovered:not(
-    .yolo-whiteboard-card-selected
-  ):not(.yolo-whiteboard-card-editing) {
-  border-color: transparent;
 }
 
 .yolo-whiteboard-card.yolo-whiteboard-spread-title::before,
@@ -40,14 +26,12 @@
   content: none;
 }
 
-/* The node is one line tall, and the first row of sheets is right under it,
- * so a name too long for its line (title-line.css) wraps upwards: the line
- * keeps its bottom edge and grows from the top (`flex-end`, which overflows
- * at the start), and nothing it covers is moved. Its width is the name's, up
- * to as wide as the document is (cardRenderer.ts's
- * `applySpreadTitleMaxWidth`). */
+/* The node is its title's box (node-title.css's `-own`), one page wide: the
+ * bar as wide as what it says, up to that. Only the bar takes the pointer —
+ * the rest of the node's width is the board's, as it is beside any other
+ * title. */
 .yolo-whiteboard-card.yolo-whiteboard-spread-title {
-  justify-content: flex-end;
+  pointer-events: none;
 }
 
 /* The sheets of the document whose title is under the pointer (the canvas's
@@ -69,6 +53,21 @@
   border-color: color-mix(in srgb, var(--interactive-accent) 45%, transparent);
   box-shadow: 0 0 0 3px
     color-mix(in srgb, var(--interactive-accent) 15%, transparent);
+}
+
+/* The copy of the sheet that just went back into its card, held over the
+ * card until it has drawn (canvas.ts's `holdFoldedCard`): a picture, not a
+ * card. Over the card that mounts after it, laid where the sheet ended (its
+ * transform is from its top-left), and nothing in it fades in again — its
+ * pictures were copied in finished. */
+.yolo-whiteboard-card.yolo-whiteboard-spread-fold-cover {
+  z-index: 1;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.yolo-whiteboard-spread-fold-cover .yolo-whiteboard-pdf-canvas {
+  animation: none;
 }
 
 /* A sheet is a page of paper: square corners, no frame of its own beyond the
@@ -141,10 +140,25 @@
   /* With the handle layer, over a dragged card. */
   z-index: 3;
   pointer-events: none;
+  transition: opacity var(--yolo-anim-duration-enter, 220ms)
+    var(--yolo-anim-ease-out, ease-out);
 }
 
 .yolo-whiteboard-spread-frame.yolo-whiteboard-spread-frame-hidden {
   display: none;
+}
+
+/* While the spread folds into its card or is dealt out of it, the frame is
+ * not of anything at rest: it fades away as the sheets leave and back once
+ * they have all landed, and cannot be taken hold of in between. */
+.yolo-whiteboard-spread-frame.yolo-whiteboard-spread-frame-folding {
+  opacity: 0;
+  transition-duration: var(--yolo-anim-duration-exit, 160ms);
+}
+
+.yolo-whiteboard-spread-frame-folding .yolo-whiteboard-spread-frame-edge,
+.yolo-whiteboard-spread-frame-folding .yolo-whiteboard-spread-frame-corner {
+  pointer-events: none;
 }
 
 /* A strip centred on the right side, wider than the line so it can be

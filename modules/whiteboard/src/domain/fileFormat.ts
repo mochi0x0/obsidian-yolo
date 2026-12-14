@@ -76,12 +76,15 @@ export type BoardNodeBase = Readonly<{
  * way its position and size are. It travels with the board for the reason
  * `camera` does.
  *
- * Fractional, because it is the coordinate both the rendered preview and the
- * live editor speak (the host's `getScrollLine`/`scrollToLine`): 12.5 is line
- * 12, half of it above the top edge. Absent — the common case — means the
- * card starts at the top of its document.
+ * Two numbers, both written and read by whatever draws the card
+ * (docs: p6-reading.md): `startLine` is the source line a block of the
+ * document itself starts on — where the card is laid out from, and shows
+ * it as the whole document would — and `startOffset` how far down that
+ * block the card's top edge is, in world units at the width it was read
+ * at. Absent — the common case — means the top of the document; no offset
+ * means the block's own top.
  */
-type ReadingWindow = Readonly<{ startLine?: number }>
+type ReadingWindow = Readonly<{ startLine?: number; startOffset?: number }>
 
 /**
  * Where a PDF card is being read: the same window as `startLine`, in the
@@ -108,6 +111,28 @@ type PageWindow = Readonly<{ startPage?: number }>
  * file.
  */
 type BoardWindow = Readonly<{ view?: PortalView }>
+
+/**
+ * What an HTML card's page keeps of itself (ui/canvas/pageBridge.ts): where
+ * it was scrolled to, and what it wrote to its `localStorage`. The same idea
+ * as `startPage` — the card is a window onto its document and the window's
+ * place is written on the node — extended to the one thing a script-driven
+ * page has that a document does not: state of its own.
+ *
+ * On the node rather than in a file beside the page, so two cards onto the
+ * same page keep two states, and the state travels with the board the way a
+ * card's position does. Not in JSON Canvas.
+ *
+ * `startScroll` is the fraction of the page's height scrolled past its top
+ * edge — 0.25 is a quarter of the way down — for `startPage`'s reason: a
+ * card can be resized, which re-lays the page at a new width, and the same
+ * place has to come back. Absent means the top. `storage` is the page's
+ * `localStorage`, key to value, as the page wrote it; absent means empty.
+ */
+type PageMemory = Readonly<{
+  startScroll?: number
+  storage?: Readonly<Record<string, string>>
+}>
 
 export type PortalView = Readonly<{ x: number; y: number; scale?: number }>
 
@@ -195,6 +220,7 @@ export type TextNode = BoardNodeBase &
 export type FileNode = BoardNodeBase &
   ReadingWindow &
   PageWindow &
+  PageMemory &
   SpreadDisplay &
   BoardWindow &
   Readonly<{
@@ -215,15 +241,51 @@ export type LinkNode = BoardNodeBase &
   }>
 
 /**
- * JSON Canvas group node: a labelled frame behind the cards. Membership is
- * geometric (a node inside the frame is in the group) rather than stored, the
- * same way Canvas does it.
+ * JSON Canvas group node: a labelled frame behind the cards.
+ *
+ * Unlike Canvas, membership is recorded, not read off the geometry: `members`
+ * names the nodes the group directly holds (a nested group holds its own),
+ * and the frame follows them (domain/groups.ts's `fitGroups`) — the node's
+ * `x`/`y`/`w`/`h` are always the frame as it is drawn, so a reader that does
+ * not know the fields (Obsidian Canvas) shows the frame where it is. A node is
+ * directly in one group at most, and no group holds itself, however deep.
+ *
+ * `bounds` is the range someone dragged the frame out to by hand, when they
+ * did: the frame is that range and its members' together, never less than
+ * what it holds. Absent, the frame is exactly its members plus a margin.
+ *
+ * A group read without `members` was written before membership was recorded
+ * (or by Canvas): its rectangle becomes its `bounds`, and the nodes wholly
+ * inside it become its members (`recordMembership`).
+ *
+ * `collapsed` puts what the group holds away behind its title bar, as small
+ * pictures in a box of fixed size. In the file the members stay where they
+ * are, and the node's rectangle is the frame they make — a reader that does
+ * not know the field shows the group open. On the board a collapsed group is
+ * that box, and holds what it put away in `stash` (domain/groupFold.ts).
  */
 export type GroupNode = BoardNodeBase &
   Readonly<{
     type: 'group'
     label?: string
+    members: readonly NodeId[]
+    bounds?: SpreadRect
+    collapsed?: boolean
+    stash?: GroupStash
   }>
+
+/**
+ * What a collapsed group put away, on the board only (domain/groupFold.ts):
+ * everything it holds — nested groups with what they put away, a PDF's
+ * sheets — and the edges among them, where they were when the group was
+ * collapsed, and the frame they made then. Moving the box moves them all:
+ * they come back offset by how far its corner is from `frame`'s.
+ */
+export type GroupStash = Readonly<{
+  frame: SpreadRect
+  nodes: readonly BoardNode[]
+  edges: readonly Edge[]
+}>
 
 /**
  * One sheet of an open spread (`PdfSpread`), on the board.
@@ -273,9 +335,11 @@ export type EdgeAnchorQuote = Readonly<{
  *   highlight in its annotation file (domain/pdfAnnotations.ts's
  *   `HighlightAnchor`) — PDF user space, one quad of eight numbers per line —
  *   so it is placed without a text layer, and the text layer's selection
- *   tuple is a hint. An end on a PDF's card also names the anchor's page in
- *   `fromPage`/`toPage`, so the end lands on that page's sheet when the
- *   document is spread out.
+ *   tuple is a hint. A passage of text carries its words; a framed area
+ *   (an `AreaAnchor`'s rectangle, one quad) has none, which is how a scanned
+ *   page, with no text to select, is connected from. An end on a PDF's card
+ *   also names the anchor's page in `fromPage`/`toPage`, so the end lands on
+ *   that page's sheet when the document is spread out.
  * - `text`: a passage of a text or note card's Markdown source, by its words
  *   and their context; `offset` is where in the source it was last found.
  */
@@ -285,7 +349,8 @@ export type EdgeAnchor =
       /** 1-based. */
       page: number
       quadPoints: readonly number[]
-      quote: EdgeAnchorQuote
+      /** The text there; absent for a framed area. */
+      quote?: EdgeAnchorQuote
       selection?: readonly [number, number, number, number]
     }>
   | Readonly<{
@@ -314,6 +379,13 @@ export type Edge = Readonly<{
    * whole of it. */
   fromAnchor?: EdgeAnchor
   toAnchor?: EdgeAnchor
+  /**
+   * On the board only: the node an end really reaches, when it is put away
+   * in a collapsed group and the end is drawn to that group's box instead
+   * (domain/groupFold.ts). Never in a file — there the end names the node.
+   */
+  fromMember?: NodeId
+  toMember?: NodeId
   /** JSON Canvas defaults: 'none' at the source, 'arrow' at the target. */
   fromEnd: EdgeEnd
   toEnd: EdgeEnd
@@ -462,7 +534,11 @@ export function parseBoardValue(json: unknown): BoardParseResult {
   }
 
   const issues: BoardParseIssue[] = []
-  const nodes = parseNodes(Array.isArray(rawNodes) ? rawNodes : [], issues)
+  const legacyGroups = new Set<NodeId>()
+  const nodes = recordMembership(
+    parseNodes(Array.isArray(rawNodes) ? rawNodes : [], issues, legacyGroups),
+    legacyGroups,
+  )
   const nodeIds = new Set(nodes.map((node) => node.id))
   const edges = parseEdges(
     Array.isArray(rawEdges) ? rawEdges : [],
@@ -486,7 +562,7 @@ export function serializeBoard(board: Board): string {
   const out: Record<string, unknown> = {
     version: board.version,
     camera: { x: board.camera.x, y: board.camera.y, scale: board.camera.scale },
-    nodes: board.nodes.map(serializeNode),
+    nodes: board.nodes.map((node) => serializeNode(node, nodeIds)),
     edges: board.edges.map((edge) => serializeEdge(edge, nodeIds)),
     ...board.extra,
   }
@@ -500,6 +576,7 @@ const TEXT_NODE_KEYS = [
   ...NODE_COMMON_KEYS,
   'text',
   'startLine',
+  'startOffset',
   'plain',
   'autoWidth',
 ] as const
@@ -507,16 +584,26 @@ const FILE_NODE_KEYS = [
   ...NODE_COMMON_KEYS,
   'file',
   'startLine',
+  'startOffset',
   'startPage',
+  'startScroll',
+  'storage',
   'spread',
   'view',
 ] as const
 const LINK_NODE_KEYS = [...NODE_COMMON_KEYS, 'url'] as const
-const GROUP_NODE_KEYS = [...NODE_COMMON_KEYS, 'label'] as const
+const GROUP_NODE_KEYS = [
+  ...NODE_COMMON_KEYS,
+  'label',
+  'members',
+  'bounds',
+  'collapsed',
+] as const
 
 function parseNodes(
   raw: readonly unknown[],
   issues: BoardParseIssue[],
+  legacyGroups: Set<NodeId>,
 ): BoardNode[] {
   const nodes: BoardNode[] = []
   const seenIds = new Set<string>()
@@ -529,8 +616,112 @@ function parseNodes(
     }
     seenIds.add(node.id)
     nodes.push(node)
+    if (
+      node.type === 'group' &&
+      !Array.isArray((entry as Record<string, unknown>).members)
+    ) {
+      legacyGroups.add(node.id)
+    }
   })
   return nodes
+}
+
+/**
+ * Makes every group's `members` a list the rest of the module can trust, and
+ * gives the groups in `legacy` — read from a file written before membership
+ * was recorded, or from Obsidian Canvas — the members the geometry gave them.
+ *
+ * A legacy group keeps its rectangle as `bounds`, so it looks as it did, and
+ * holds what is wholly inside it: the rule Canvas applies, and the one this
+ * module applied until membership was recorded. A node inside several frames
+ * belongs to the innermost; an open PDF spread is judged by its title, the
+ * thing that stands for the document.
+ *
+ * Then, for every group: members that are not nodes of this board, repeats,
+ * and the group itself are dropped; a node named by two groups stays with the
+ * first; and a membership that would make a group hold itself, however deep,
+ * is dropped. The same tolerance an edge to a missing node gets — the file is
+ * read, not rejected.
+ */
+export function recordMembership(
+  nodes: readonly BoardNode[],
+  legacy: ReadonlySet<NodeId>,
+): BoardNode[] {
+  const out = nodes.slice()
+  if (legacy.size > 0) {
+    const index = new Map(nodes.map((node, at) => [node.id, at]))
+    const area = (rect: SpreadRect) => rect.w * rect.h
+    // Which of two frames is outside the other, when each contains the
+    // other's rectangle: the larger, or, the same size, the one drawn first.
+    const outside = (a: BoardNode, b: BoardNode) =>
+      area(a) > area(b) ||
+      (area(a) === area(b) && (index.get(a.id) ?? 0) < (index.get(b.id) ?? 0))
+    const frames = nodes.filter((node) => legacy.has(node.id))
+    const held = new Map<NodeId, NodeId[]>(frames.map((f) => [f.id, []]))
+    for (const node of nodes) {
+      const rect = containmentRect(node)
+      let parent: BoardNode | null = null
+      for (const frame of frames) {
+        if (frame.id === node.id || !containsRect(frame, rect)) continue
+        if (node.type === 'group' && !outside(frame, node)) continue
+        if (!parent || outside(parent, frame)) parent = frame
+      }
+      if (parent) held.get(parent.id)?.push(node.id)
+    }
+    for (const [at, node] of out.entries()) {
+      if (node.type !== 'group' || !legacy.has(node.id)) continue
+      out[at] = {
+        ...node,
+        members: held.get(node.id) ?? [],
+        bounds: { x: node.x, y: node.y, w: node.w, h: node.h },
+      }
+    }
+  }
+
+  const ids = new Set(
+    out.filter((node) => node.type !== 'pdf-page').map((node) => node.id),
+  )
+  const parentOf = new Map<NodeId, NodeId>()
+  const holds = (group: NodeId, id: NodeId): boolean => {
+    for (let at: NodeId | undefined = group; at; at = parentOf.get(at)) {
+      if (at === id) return true
+    }
+    return false
+  }
+  for (const [at, node] of out.entries()) {
+    if (node.type !== 'group') continue
+    const members: NodeId[] = []
+    for (const id of node.members) {
+      if (!ids.has(id) || parentOf.has(id) || holds(node.id, id)) continue
+      parentOf.set(id, node.id)
+      members.push(id)
+    }
+    if (
+      members.length !== node.members.length ||
+      members.some((id, i) => id !== node.members[i])
+    ) {
+      out[at] = { ...node, members }
+    }
+  }
+  return out
+}
+
+/** What of a node a legacy frame has to contain for the node to be in it:
+ * its rectangle, or for an open spread its title. */
+function containmentRect(node: BoardNode): SpreadRect {
+  if (node.type === 'file' && node.spread?.open === true) {
+    return node.spread.title
+  }
+  return node
+}
+
+function containsRect(outer: SpreadRect, inner: SpreadRect): boolean {
+  return (
+    outer.x <= inner.x &&
+    outer.y <= inner.y &&
+    outer.x + outer.w >= inner.x + inner.w &&
+    outer.y + outer.h >= inner.y + inner.h
+  )
 }
 
 function parseNode(
@@ -596,6 +787,7 @@ function parseNode(
         file,
         ...parseReadingWindow(entry),
         ...parsePageWindow(entry),
+        ...parsePageMemory(entry),
         ...parseSpread(entry),
         ...parseBoardWindow(entry),
         extra: extractExtra(entry, FILE_NODE_KEYS),
@@ -621,10 +813,18 @@ function parseNode(
     }
     case 'group': {
       const label = typeof entry.label === 'string' ? entry.label : undefined
+      // Checked whole by `recordMembership`, once every node is known.
+      const members = Array.isArray(entry.members)
+        ? entry.members.filter(isNonEmptyString)
+        : []
+      const bounds = parseSpreadRect(entry.bounds)
       return {
         ...base,
         type: 'group',
         ...(label === undefined ? {} : { label }),
+        members,
+        ...(bounds ? { bounds } : {}),
+        ...(entry.collapsed === true ? { collapsed: true } : {}),
         extra: extractExtra(entry, GROUP_NODE_KEYS),
       }
     }
@@ -647,10 +847,14 @@ function parseNode(
  */
 function parseReadingWindow(entry: Record<string, unknown>): {
   startLine?: number
+  startOffset?: number
 } {
-  const value = entry.startLine
-  if (!isFiniteNumber(value) || value <= 0) return {}
-  return { startLine: value }
+  const line = entry.startLine
+  const offset = entry.startOffset
+  return {
+    ...(isFiniteNumber(line) && line > 0 ? { startLine: line } : {}),
+    ...(isFiniteNumber(offset) && offset > 0 ? { startOffset: offset } : {}),
+  }
 }
 
 /** Bare text is written `true` or not at all; anything else is a card. */
@@ -672,6 +876,28 @@ function parsePageWindow(entry: Record<string, unknown>): {
   const value = entry.startPage
   if (!isFiniteNumber(value) || value <= 1) return {}
   return { startPage: value }
+}
+
+/** A scroll is a fraction of the page strictly inside it, and storage keeps
+ * the entries that are strings — the only thing `localStorage` can hold. */
+function parsePageMemory(entry: Record<string, unknown>): PageMemory {
+  const scroll = entry.startScroll
+  const raw = entry.storage
+  // `fromEntries` rather than assignment, so a key such as `__proto__` is
+  // kept as the entry it is.
+  const storage: Record<string, string> = isPlainObject(raw)
+    ? Object.fromEntries(
+        Object.entries(raw).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        ),
+      )
+    : {}
+  return {
+    ...(isFiniteNumber(scroll) && scroll > 0 && scroll < 1
+      ? { startScroll: scroll }
+      : {}),
+    ...(Object.keys(storage).length > 0 ? { storage } : {}),
+  }
 }
 
 /** A portal's window is a finite point, or there is none. */
@@ -764,7 +990,15 @@ function parseNodeGeometry(
   }
 }
 
-export function serializeNode(node: BoardNode): Record<string, unknown> {
+/**
+ * `nodeIds` are the ids of the nodes written beside this one: a group's
+ * member that is not among them (deleted — an undo may bring it back) is
+ * left out, as an edge to it is. Without them, every member is written.
+ */
+export function serializeNode(
+  node: BoardNode,
+  nodeIds?: ReadonlySet<NodeId>,
+): Record<string, unknown> {
   const common = {
     id: node.id,
     type: node.type,
@@ -780,6 +1014,7 @@ export function serializeNode(node: BoardNode): Record<string, unknown> {
         ...common,
         text: node.text,
         startLine: node.startLine,
+        startOffset: node.startOffset,
         plain: node.plain === true ? true : undefined,
         autoWidth:
           node.plain === true && node.autoWidth === true ? true : undefined,
@@ -790,7 +1025,10 @@ export function serializeNode(node: BoardNode): Record<string, unknown> {
         ...common,
         file: node.file,
         startLine: node.startLine,
+        startOffset: node.startOffset,
         startPage: node.startPage,
+        startScroll: node.startScroll,
+        storage: node.storage,
         spread: serializeSpread(node.spread),
         view: node.view
           ? {
@@ -807,7 +1045,26 @@ export function serializeNode(node: BoardNode): Record<string, unknown> {
     case 'link':
       return { ...common, url: node.url, ...node.extra }
     case 'group':
-      return { ...common, label: node.label, ...node.extra }
+      // A collapsed group's contents are opened back out of it
+      // (domain/groupFold.ts's `fileShape`) before anything writes it; one
+      // reaching here would write the group without what it holds.
+      if (node.stash) {
+        throw new Error(
+          `serializeNode: "${node.id}" still holds what it put away, which only exists on the board`,
+        )
+      }
+      return {
+        ...common,
+        label: node.label,
+        members: nodeIds
+          ? node.members.filter((id) => nodeIds.has(id))
+          : node.members,
+        bounds: node.bounds
+          ? [node.bounds.x, node.bounds.y, node.bounds.w, node.bounds.h]
+          : undefined,
+        collapsed: node.collapsed === true ? true : undefined,
+        ...node.extra,
+      }
     case 'pdf-page':
       // A board is folded back (domain/spread.ts's `collapseBoard`) before
       // anything writes it; a sheet reaching here would be written as a node
@@ -974,7 +1231,6 @@ function parseEdgePage(value: unknown): number | undefined {
 function parseEdgeAnchor(value: unknown): EdgeAnchor | undefined {
   if (!isPlainObject(value)) return undefined
   const quote = parseAnchorQuote(value.quote)
-  if (!quote) return undefined
   if (value.kind === 'pdf') {
     const { page, quadPoints, selection } = value
     if (!(Number.isInteger(page) && (page as number) >= 1)) return undefined
@@ -996,11 +1252,12 @@ function parseEdgeAnchor(value: unknown): EdgeAnchor | undefined {
       kind: 'pdf',
       page: page as number,
       quadPoints: quadPoints,
-      quote,
+      ...(quote === undefined ? {} : { quote }),
       ...(hint === undefined ? {} : { selection: hint }),
     }
   }
   if (value.kind === 'text') {
+    if (!quote) return undefined
     const { offset } = value
     if (!(Number.isInteger(offset) && (offset as number) >= 0)) return undefined
     return { kind: 'text', quote, offset: offset as number }

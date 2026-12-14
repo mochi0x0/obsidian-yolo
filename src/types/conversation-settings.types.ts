@@ -1,13 +1,13 @@
 // Kept structurally in sync with `PersistedChatMode`
-// (`src/components/chat-view/chat-input/ChatModeSelect.tsx`) without
+// (`src/core/agent/chat-mode.ts`) without
 // importing it — `types/` stays a leaf module that `components/` depends on,
 // never the reverse.
 export type ConversationOverrideSettings = {
   chatMode?: 'ask' | 'agent' | 'max' | `module:${string}:${string}` | null
   /**
    * Per-mode YOLO trust profile. Agent and Max each own one; Ask has none and
-   * reads Agent's. See `yoloPreferenceKeyForMode` for the single place that
-   * decides which field a mode reads and writes.
+   * reads Agent's. See `trustProfileForMode` for the single place that
+   * decides which profile a mode reads and writes.
    */
   agentYoloEnabled?: boolean | null
   maxYoloEnabled?: boolean | null
@@ -20,6 +20,8 @@ export type ConversationOverrideSettings = {
     omp?: 'agent' | 'plan' | null
     grok?: 'agent' | 'plan' | null
     codebuddy?: 'agent' | 'plan' | null
+    antigravity?: 'agent' | 'plan' | null
+    opencode?: 'agent' | 'plan' | null
   } | null
   /** Per-conversation CLI YOLO flag, keyed like settings `cliAgentYoloEnabledByRuntime`. */
   cliAgentYoloEnabledByRuntime?: {
@@ -30,10 +32,7 @@ export type ConversationOverrideSettings = {
     omp?: boolean | null
     grok?: boolean | null
     codebuddy?: boolean | null
+    antigravity?: boolean | null
+    opencode?: boolean | null
   } | null
-  temperature?: number | null
-  top_p?: number | null
-  stream?: boolean | null
-  useWebSearch?: boolean | null
-  useUrlContext?: boolean | null
 }
